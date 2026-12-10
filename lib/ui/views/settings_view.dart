@@ -1,0 +1,651 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../../models/config.dart';
+import '../../state/app_controller.dart';
+import '../widgets/oauth_credentials_dialog.dart';
+
+class SettingsView extends StatefulWidget {
+  final AppController controller;
+
+  const SettingsView({super.key, required this.controller});
+
+  @override
+  State<SettingsView> createState() => _SettingsViewState();
+}
+
+class _SettingsViewState extends State<SettingsView> {
+  late AppConfig _draft;
+  late final TextEditingController _targetCalController;
+  late final TextEditingController _readCalsController;
+  bool _dirty = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _targetCalController = TextEditingController();
+    _readCalsController = TextEditingController();
+    _syncFromController();
+  }
+
+  @override
+  void didUpdateWidget(covariant SettingsView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_dirty) {
+      _syncFromController();
+    }
+  }
+
+  void _syncFromController() {
+    _draft = widget.controller.config;
+    _targetCalController.text = _draft.googleCalendar.targetCalendarId;
+    _readCalsController.text =
+        _draft.googleCalendar.readCalendarIds.join(', ');
+  }
+
+  @override
+  void dispose() {
+    _targetCalController.dispose();
+    _readCalsController.dispose();
+    super.dispose();
+  }
+
+  Future<bool> _configureCredentials() async {
+    final result = await showDialog<OAuthCredentialsResult>(
+      context: context,
+      builder: (_) => const OAuthCredentialsDialog(),
+    );
+    if (result == null) return false;
+    await widget.controller.saveOAuthCredentials(
+      clientId: result.clientId,
+      clientSecret: result.clientSecret,
+    );
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('OAuth credentials saved securely.')),
+      );
+    }
+    return true;
+  }
+
+  Future<void> _signInWithGoogle() async {
+    if (!widget.controller.hasOAuthCredentials) {
+      final configured = await _configureCredentials();
+      if (!configured) return;
+    }
+    await widget.controller.authenticateGoogleCalendar();
+  }
+
+  void _updateDraft(AppConfig next) {
+    setState(() {
+      _draft = next;
+      _dirty = true;
+    });
+  }
+
+  Future<void> _save() async {
+    final readIds = _readCalsController.text
+        .split(',')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+
+    final toSave = _draft.copyWith(
+      googleCalendar: _draft.googleCalendar.copyWith(
+        targetCalendarId: _targetCalController.text.trim().isEmpty
+            ? 'primary'
+            : _targetCalController.text.trim(),
+        readCalendarIds: readIds,
+      ),
+    );
+
+    try {
+      await widget.controller.saveConfig(toSave);
+      setState(() {
+        _draft = widget.controller.config;
+        _dirty = false;
+      });
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Configuration saved.')),
+        );
+      }
+    } on ConfigValidationException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Invalid configuration: ${e.message}')),
+        );
+      }
+    }
+  }
+
+  Future<void> _editSlot(int index, TimeSlotConfig initial) async {
+    final result = await showDialog<TimeSlotConfig>(
+      context: context,
+      builder: (_) => _SlotEditorDialog(initial: initial),
+    );
+    if (result != null) {
+      final updated = List<TimeSlotConfig>.from(_draft.timeSlots);
+      updated[index] = result;
+      _updateDraft(_draft.copyWith(timeSlots: updated));
+    }
+  }
+
+  Future<void> _addSlot() async {
+    final candidate = TimeSlotConfig(
+      name: 'slot_${_draft.timeSlots.length + 1}',
+      days: 'Mon-Fri',
+      start: '18:00',
+      end: '20:00',
+      slotType: SlotType.available,
+      strictness: Strictness.soft,
+    );
+    final result = await showDialog<TimeSlotConfig>(
+      context: context,
+      builder: (_) => _SlotEditorDialog(initial: candidate),
+    );
+    if (result != null) {
+      final updated = List<TimeSlotConfig>.from(_draft.timeSlots)..add(result);
+      _updateDraft(_draft.copyWith(timeSlots: updated));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final g = _draft.general;
+    final gcal = _draft.googleCalendar;
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Expanded(
+              child: Text(
+                'Config: ${widget.controller.configPath}',
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            FilledButton.icon(
+              onPressed: _save,
+              icon: const Icon(Icons.save_outlined, size: 18),
+              label: Text(_dirty ? 'Save Changes *' : 'Save Config'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'General Scheduling',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                const SizedBox(height: 12),
+                _StepperRow(
+                  label: 'Minimum Chunk (minutes)',
+                  value: g.defaultMinChunkMinutes,
+                  min: 5,
+                  step: 5,
+                  onChanged: (v) => _updateDraft(
+                    _draft.copyWith(
+                      general: g.copyWith(defaultMinChunkMinutes: v),
+                    ),
+                  ),
+                ),
+                const Divider(),
+                _StepperRow(
+                  label: 'Buffer Between Tasks (minutes)',
+                  value: g.defaultBufferMinutes,
+                  min: 0,
+                  step: 5,
+                  onChanged: (v) => _updateDraft(
+                    _draft.copyWith(
+                      general: g.copyWith(defaultBufferMinutes: v),
+                    ),
+                  ),
+                ),
+                const Divider(),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Auto-schedule on CLI add'),
+                  value: g.autoScheduleOnCli,
+                  onChanged: (v) => _updateDraft(
+                    _draft.copyWith(
+                      general: g.copyWith(autoScheduleOnCli: v),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Google Calendar Integration',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                const SizedBox(height: 8),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Enable Google Calendar Sync'),
+                  value: gcal.enabled,
+                  onChanged: (v) => _updateDraft(
+                    _draft.copyWith(
+                      googleCalendar: gcal.copyWith(enabled: v),
+                    ),
+                  ),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Import todo.txt events as tasks'),
+                  value: gcal.importCalendarTasks,
+                  onChanged: (v) => _updateDraft(
+                    _draft.copyWith(
+                      googleCalendar: gcal.copyWith(importCalendarTasks: v),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _targetCalController,
+                  decoration: const InputDecoration(
+                    labelText: 'Target Calendar ID',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  onChanged: (_) => setState(() => _dirty = true),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _readCalsController,
+                  decoration: const InputDecoration(
+                    labelText: 'Read Calendar IDs (comma-separated, empty = all)',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  onChanged: (_) => setState(() => _dirty = true),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    Chip(
+                      avatar: Icon(
+                        widget.controller.hasOAuthCredentials
+                            ? Icons.verified_user_outlined
+                            : Icons.key_off_outlined,
+                        size: 16,
+                      ),
+                      label: Text(
+                        widget.controller.hasOAuthCredentials
+                            ? 'OAuth Credentials: ${widget.controller.clientIdPreview ?? 'Configured'}'
+                            : 'OAuth Credentials: Not configured',
+                      ),
+                    ),
+                    Chip(
+                      avatar: Icon(
+                        widget.controller.hasOAuthToken
+                            ? Icons.check_circle_outline
+                            : Icons.account_circle_outlined,
+                        size: 16,
+                      ),
+                      label: Text(
+                        widget.controller.hasOAuthToken
+                            ? 'Signed in'
+                            : 'Not signed in',
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: _configureCredentials,
+                      icon: const Icon(Icons.key_outlined, size: 18),
+                      label: Text(
+                        widget.controller.hasOAuthCredentials
+                            ? 'Update OAuth Secrets'
+                            : 'Enter OAuth Secrets',
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _signInWithGoogle,
+                      icon: const Icon(Icons.login, size: 18),
+                      label: const Text('Sign In with Google'),
+                    ),
+                    if (widget.controller.hasOAuthToken)
+                      TextButton.icon(
+                        onPressed: widget.controller.signOutGoogleCalendar,
+                        icon: const Icon(Icons.logout, size: 18),
+                        label: const Text('Sign Out'),
+                      ),
+                    FilledButton.tonalIcon(
+                      onPressed: widget.controller.syncGoogleCalendar,
+                      icon: const Icon(Icons.sync, size: 18),
+                      label: const Text('Sync Now'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      'Recurring Time Slots (${_draft.timeSlots.length})',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: _addSlot,
+                      icon: const Icon(Icons.add, size: 18),
+                      label: const Text('Add Slot'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                if (_draft.timeSlots.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 12),
+                    child: Text('No recurring time slots configured.'),
+                  )
+                else
+                  for (var i = 0; i < _draft.timeSlots.length; i++) ...[
+                    if (i > 0) const Divider(height: 1),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(_draft.timeSlots[i].name),
+                      subtitle: Text(
+                        '${_draft.timeSlots[i].days} • ${_draft.timeSlots[i].start}-${_draft.timeSlots[i].end} • '
+                        '${_draft.timeSlots[i].slotType.wireValue} (${_draft.timeSlots[i].strictness.wireValue})'
+                        '${_draft.timeSlots[i].contextFilter != null ? ' • @${_draft.timeSlots[i].contextFilter}' : ''}',
+                      ),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: 'Edit slot',
+                            icon: const Icon(Icons.edit_outlined),
+                            onPressed: () => _editSlot(i, _draft.timeSlots[i]),
+                          ),
+                          IconButton(
+                            tooltip: 'Delete slot',
+                            icon: Icon(
+                              Icons.delete_outline,
+                              color: Theme.of(context).colorScheme.error,
+                            ),
+                            onPressed: () {
+                              final updated =
+                                  List<TimeSlotConfig>.from(_draft.timeSlots)
+                                    ..removeAt(i);
+                              _updateDraft(_draft.copyWith(timeSlots: updated));
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _StepperRow extends StatelessWidget {
+  final String label;
+  final int value;
+  final int min;
+  final int step;
+  final ValueChanged<int> onChanged;
+
+  const _StepperRow({
+    required this.label,
+    required this.value,
+    required this.min,
+    required this.step,
+    required this.onChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Expanded(child: Text(label)),
+        IconButton(
+          onPressed: value - step >= min ? () => onChanged(value - step) : null,
+          icon: const Icon(Icons.remove_circle_outline),
+        ),
+        SizedBox(
+          width: 44,
+          child: Text(
+            '$value',
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+        ),
+        IconButton(
+          onPressed:
+              value + step <= 24 * 60 ? () => onChanged(value + step) : null,
+          icon: const Icon(Icons.add_circle_outline),
+        ),
+      ],
+    );
+  }
+}
+
+class _SlotEditorDialog extends StatefulWidget {
+  final TimeSlotConfig initial;
+  const _SlotEditorDialog({required this.initial});
+
+  @override
+  State<_SlotEditorDialog> createState() => _SlotEditorDialogState();
+}
+
+class _SlotEditorDialogState extends State<_SlotEditorDialog> {
+  late TextEditingController _nameController;
+  late TextEditingController _daysController;
+  late TextEditingController _startController;
+  late TextEditingController _endController;
+  late TextEditingController _contextController;
+  late SlotType _slotType;
+  late Strictness _strictness;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameController = TextEditingController(text: widget.initial.name);
+    _daysController = TextEditingController(text: widget.initial.days);
+    _startController = TextEditingController(text: widget.initial.start);
+    _endController = TextEditingController(text: widget.initial.end);
+    _contextController =
+        TextEditingController(text: widget.initial.contextFilter ?? '');
+    _slotType = widget.initial.slotType;
+    _strictness = widget.initial.strictness;
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _daysController.dispose();
+    _startController.dispose();
+    _endController.dispose();
+    _contextController.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final ctx = _contextController.text.trim().replaceFirst(RegExp(r'^@'), '');
+    final candidate = TimeSlotConfig(
+      name: _nameController.text.trim(),
+      days: _daysController.text.trim(),
+      start: _startController.text.trim(),
+      end: _endController.text.trim(),
+      slotType: _slotType,
+      contextFilter: ctx.isEmpty ? null : ctx,
+      strictness: _strictness,
+    );
+    try {
+      if (candidate.name.isEmpty) {
+        throw const ConfigValidationException('Slot name cannot be empty');
+      }
+      candidate.timeBounds();
+      candidate.activeWeekdays();
+      Navigator.of(context).pop(candidate);
+    } on ConfigValidationException catch (e) {
+      setState(() => _error = e.message);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Edit Time Slot'),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: _nameController,
+                decoration: const InputDecoration(
+                  labelText: 'Name',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _daysController,
+                decoration: const InputDecoration(
+                  labelText: 'Days (e.g. Mon-Fri, Mon-Sun, Mon,Wed,Fri)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _startController,
+                      decoration: const InputDecoration(
+                        labelText: 'Start (HH:MM)',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: TextField(
+                      controller: _endController,
+                      decoration: const InputDecoration(
+                        labelText: 'End (HH:MM)',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<SlotType>(
+                      initialValue: _slotType,
+                      decoration: const InputDecoration(
+                        labelText: 'Type',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: SlotType.values
+                          .map((t) => DropdownMenuItem(
+                                value: t,
+                                child: Text(t.wireValue),
+                              ))
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) setState(() => _slotType = v);
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: DropdownButtonFormField<Strictness>(
+                      initialValue: _strictness,
+                      decoration: const InputDecoration(
+                        labelText: 'Strictness',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: Strictness.values
+                          .map((s) => DropdownMenuItem(
+                                value: s,
+                                child: Text(s.wireValue),
+                              ))
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) setState(() => _strictness = v);
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _contextController,
+                decoration: const InputDecoration(
+                  labelText: 'Context Filter (optional, e.g. work)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _error!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _save,
+          child: const Text('Save Slot'),
+        ),
+      ],
+    );
+  }
+}

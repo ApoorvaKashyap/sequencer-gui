@@ -1,0 +1,133 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sequencer/models/config.dart';
+import 'package:sequencer/models/schedule.dart';
+import 'package:sequencer/models/task.dart';
+import 'package:sequencer/services/scheduler_service.dart';
+
+AppConfig _sampleConfig() {
+  final defaults = AppConfig.defaults();
+  return AppConfig(
+    general: defaults.general.copyWith(
+      defaultBufferMinutes: 0,
+      defaultMinChunkMinutes: 15,
+    ),
+    googleCalendar: defaults.googleCalendar,
+    timeSlots: const [
+      TimeSlotConfig(
+        name: 'sleep',
+        days: 'Mon-Sun',
+        start: '23:00',
+        end: '07:00',
+        slotType: SlotType.blocked,
+        strictness: Strictness.hard,
+      ),
+    ],
+  );
+}
+
+void main() {
+  group('SchedulerService', () {
+    test('respects hard sleep block and priority order', () {
+      final scheduler = SchedulerService(_sampleConfig());
+      final low = Task.parseTodoLine('(C) Low priority task dur:1h', TaskSource.cli);
+      final high = Task.parseTodoLine('(A) Urgent task dur:1h', TaskSource.cli);
+      final now = CivilDateTime(2026, 12, 7, 6, 0);
+
+      final proposal = scheduler.proposeSchedule(
+        tasks: [low, high],
+        existingSlots: const [],
+        protectedBlocks: const [],
+        now: now,
+      );
+
+      expect(proposal.slots.length, 2);
+      final highSlot = proposal.slots.firstWhere((s) => s.taskId == high.id);
+      final lowSlot = proposal.slots.firstWhere((s) => s.taskId == low.id);
+
+      expect(highSlot.startTime.time, const ClockTime(7, 0));
+      expect(highSlot.endTime.time, const ClockTime(8, 0));
+      expect(lowSlot.startTime.time, const ClockTime(8, 0));
+    });
+
+    test('splits long task around protected calendar meeting', () {
+      final scheduler = SchedulerService(_sampleConfig());
+      final task =
+          Task.parseTodoLine('(A) Deep work dur:2h split:yes', TaskSource.cli);
+      final now = CivilDateTime(2026, 12, 7, 9, 0);
+      final meeting = ProtectedBlock(
+        title: 'Team Standup',
+        startTime: CivilDateTime(2026, 12, 7, 10, 0),
+        endTime: CivilDateTime(2026, 12, 7, 11, 0),
+      );
+
+      final proposal = scheduler.proposeSchedule(
+        tasks: [task],
+        existingSlots: const [],
+        protectedBlocks: [meeting],
+        now: now,
+      );
+
+      expect(proposal.slots.length, 2);
+      expect(proposal.slots[0].startTime.time, const ClockTime(9, 0));
+      expect(proposal.slots[0].endTime.time, const ClockTime(10, 0));
+      expect(proposal.slots[1].startTime.time, const ClockTime(11, 0));
+      expect(proposal.slots[1].endTime.time, const ClockTime(12, 0));
+    });
+
+    test('collects soft constraint warning when fallback is needed', () {
+      final base = _sampleConfig();
+      final cfg = base.copyWith(
+        timeSlots: [
+          ...base.timeSlots,
+          const TimeSlotConfig(
+            name: 'work',
+            days: 'Mon-Sun',
+            start: '07:00',
+            end: '23:00',
+            slotType: SlotType.context,
+            contextFilter: 'work',
+            strictness: Strictness.soft,
+          ),
+        ],
+      );
+      final scheduler = SchedulerService(cfg);
+      final task = Task.parseTodoLine('(A) Errand @home dur:30m', TaskSource.cli);
+      final now = CivilDateTime(2026, 12, 7, 8, 0);
+
+      final proposal = scheduler.proposeSchedule(
+        tasks: [task],
+        existingSlots: const [],
+        protectedBlocks: const [],
+        now: now,
+      );
+
+      expect(proposal.slots.length, 1);
+      expect(proposal.slots[0].hasSoftWarning, isTrue);
+      expect(proposal.slots[0].warningReason, contains('prefers @work'));
+    });
+
+    test('paces splittable task chunks across days until deadline', () {
+      final scheduler = SchedulerService(_sampleConfig());
+      final task = Task.parseTodoLine(
+        '(A) Big project dur:4h split:yes due:2026-12-10',
+        TaskSource.cli,
+      );
+      final now = CivilDateTime(2026, 12, 7, 9, 0);
+
+      final proposal = scheduler.proposeSchedule(
+        tasks: [task],
+        existingSlots: const [],
+        protectedBlocks: const [],
+        now: now,
+      );
+
+      expect(proposal.slots.length, 4);
+      for (var i = 0; i < proposal.slots.length; i++) {
+        final s = proposal.slots[i];
+        expect(s.startTime.minutesUntil(s.endTime), 60);
+        expect(s.startTime.date, CivilDate(2026, 12, 7 + i));
+      }
+    });
+  });
+}
+
