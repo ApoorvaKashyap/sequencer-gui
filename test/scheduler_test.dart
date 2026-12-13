@@ -128,6 +128,32 @@ void main() {
         expect(s.startTime.date, CivilDate(2026, 12, 7 + i));
       }
     });
+
+    test('does not emit redundant bump warnings for already-overdue tasks', () {
+      final scheduler = SchedulerService(_sampleConfig());
+      final task = Task.parseTodoLine(
+        '(C) Overdue task dur:30m due:2026-12-01',
+        TaskSource.cli,
+      );
+      final now = CivilDateTime(2026, 12, 7, 9, 0);
+
+      final proposal = scheduler.proposeSchedule(
+        tasks: [task],
+        existingSlots: const [],
+        protectedBlocks: const [],
+        now: now,
+      );
+
+      expect(proposal.slots.length, 1);
+      expect(
+        proposal.warnings.where((w) => w.message.contains('Bumped effective priority')),
+        isEmpty,
+      );
+      expect(
+        proposal.warnings.where((w) => w.message.contains('past due date')),
+        hasLength(1),
+      );
+    });
   });
 }
 

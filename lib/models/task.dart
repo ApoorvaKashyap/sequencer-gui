@@ -281,6 +281,7 @@ class Task {
     String input,
     TaskSource source, {
     Uuid? uuid,
+    bool allowCompleted = true,
   }) {
     final sanitized = sanitizeText(input);
     final rawTodoLine = sanitized.trim();
@@ -294,6 +295,11 @@ class Task {
     // 1. Optional completion marker: "x"
     var completed = false;
     if (idx < tokens.length && tokens[idx] == 'x') {
+      if (!allowCompleted) {
+        throw const TaskParseException(
+          'New tasks cannot start with completion marker "x"',
+        );
+      }
       completed = true;
       idx++;
     }
@@ -427,6 +433,62 @@ class Task {
     return parts.join(' ');
   }
 
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'description': description,
+        'priority': priority,
+        'completed': completed,
+        'created_date': createdDate.formatIso(),
+        'completed_date': completedDate?.formatIso(),
+        'due_date': dueDate?.formatIso(),
+        'duration_minutes': durationMinutes,
+        'is_splittable': isSplittable,
+        'min_chunk_minutes': minChunkMinutes,
+        'preferred_window_start': preferredWindow?.start.formatHhMm(),
+        'preferred_window_end': preferredWindow?.end.formatHhMm(),
+        'projects': projects,
+        'contexts': contexts,
+        'source': source.wireValue,
+        'raw_todo_line': rawTodoLine,
+      };
+
+  factory Task.fromJson(Map<String, dynamic> json) {
+    final winStart = json['preferred_window_start'] as String?;
+    final winEnd = json['preferred_window_end'] as String?;
+    final preferredWindow = (winStart != null && winEnd != null)
+        ? TimeWindow(
+            start: ClockTime.parseHhMm(winStart),
+            end: ClockTime.parseHhMm(winEnd),
+          )
+        : null;
+
+    return Task(
+      id: json['id'] as String,
+      description: json['description'] as String,
+      priority: json['priority'] as String?,
+      completed: json['completed'] as bool,
+      createdDate: CivilDate.parseIso(json['created_date'] as String),
+      completedDate: (json['completed_date'] as String?) != null
+          ? CivilDate.parseIso(json['completed_date'] as String)
+          : null,
+      dueDate: (json['due_date'] as String?) != null
+          ? CivilDate.parseIso(json['due_date'] as String)
+          : null,
+      durationMinutes: (json['duration_minutes'] as num).toInt(),
+      isSplittable: json['is_splittable'] as bool,
+      minChunkMinutes: (json['min_chunk_minutes'] as num?)?.toInt(),
+      preferredWindow: preferredWindow,
+      projects: List.unmodifiable(
+        ((json['projects'] as List?) ?? const []).map((e) => e.toString()),
+      ),
+      contexts: List.unmodifiable(
+        ((json['contexts'] as List?) ?? const []).map((e) => e.toString()),
+      ),
+      source: TaskSource.fromWire((json['source'] as String?) ?? 'gui'),
+      rawTodoLine: json['raw_todo_line'] as String,
+    );
+  }
+
   static bool _isPriorityToken(String tok) {
     if (tok.length != 3) return false;
     final c = tok.codeUnitAt(1);
@@ -517,13 +579,22 @@ class Task {
     final startStr = input.substring(0, dashIdx);
     final endStr = input.substring(dashIdx + 1);
     try {
+      final start = ClockTime.parseHhMm(startStr);
+      final end = ClockTime.parseHhMm(endStr);
+      if (start == end) {
+        throw TaskParseException(
+          "Invalid time window '$input' (start and end cannot be equal)",
+        );
+      }
       return TimeWindow(
-        start: ClockTime.parseHhMm(startStr),
-        end: ClockTime.parseHhMm(endStr),
+        start: start,
+        end: end,
       );
-    } on TaskParseException {
+    } on TaskParseException catch (e) {
       throw TaskParseException(
-        "Invalid time window '$input' (expected HH:MM-HH:MM)",
+        e.message.startsWith('Invalid time window')
+            ? e.message
+            : "Invalid time window '$input' (expected HH:MM-HH:MM)",
       );
     }
   }

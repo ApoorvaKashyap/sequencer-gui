@@ -6,7 +6,7 @@ import 'package:sequencer/services/database_service.dart';
 void main() {
   group('DatabaseService (in-memory SQLite)', () {
     test('inserts, deduplicates imports, schedules, and completes tasks', () async {
-      final db = await DatabaseService.connect(':memory:');
+      final db = await DatabaseService.connect(inMemory: true);
       try {
         final t1 = Task.parseTodoLine('(A) Task one dur:30m', TaskSource.gui);
         final t2 = Task.parseTodoLine('(B) Task two dur:1h', TaskSource.gcal);

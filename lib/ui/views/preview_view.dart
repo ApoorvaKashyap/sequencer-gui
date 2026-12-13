@@ -1,7 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../models/schedule.dart';
+import '../../services/scheduler_service.dart';
 import '../../state/app_controller.dart';
+import '../theme/sequencer_theme.dart';
 
 class PreviewView extends StatelessWidget {
   final AppController controller;
@@ -11,6 +13,7 @@ class PreviewView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final proposal = controller.proposal;
+    final isBusy = controller.isBusy;
     if (proposal == null) {
       return Center(
         child: Column(
@@ -28,13 +31,32 @@ class PreviewView extends StatelessWidget {
             ),
             const SizedBox(height: 12),
             FilledButton.icon(
-              onPressed: controller.generateProposal,
+              onPressed: isBusy ? null : controller.generateProposal,
               icon: const Icon(Icons.auto_fix_high),
               label: const Text('Generate Schedule Proposal'),
             ),
           ],
         ),
       );
+    }
+
+    final diffTaskIds = {for (final d in proposal.diffs) d.taskId};
+    final unchangedEntries = <(String taskId, String description, String summary)>[];
+    final slotsByTask = <String, List<ScheduledSlot>>{};
+    for (final s in proposal.slots) {
+      (slotsByTask[s.taskId] ??= []).add(s);
+    }
+    for (final task in controller.tasks) {
+      if (!diffTaskIds.contains(task.id)) {
+        final taskSlots = slotsByTask[task.id];
+        if (taskSlots != null && taskSlots.isNotEmpty) {
+          unchangedEntries.add((
+            task.id,
+            task.description,
+            SchedulerService.formatSlotsSummary(taskSlots),
+          ));
+        }
+      }
     }
 
     return Column(
@@ -56,18 +78,18 @@ class PreviewView extends StatelessWidget {
                 children: [
                   if (controller.deferredTaskIds.isNotEmpty)
                     OutlinedButton.icon(
-                      onPressed: controller.undoDeferrals,
+                      onPressed: isBusy ? null : controller.undoDeferrals,
                       icon: const Icon(Icons.undo, size: 18),
                       label: Text(
                         'Undo Deferrals (${controller.deferredTaskIds.length})',
                       ),
                     ),
                   OutlinedButton(
-                    onPressed: controller.discardProposal,
+                    onPressed: isBusy ? null : controller.discardProposal,
                     child: const Text('Discard'),
                   ),
                   FilledButton.icon(
-                    onPressed: controller.applyProposal,
+                    onPressed: isBusy ? null : controller.applyProposal,
                     icon: const Icon(Icons.check, size: 18),
                     label: const Text('Apply Schedule'),
                   ),
@@ -96,12 +118,70 @@ class PreviewView extends StatelessWidget {
                 for (final diff in proposal.diffs) ...[
                   _DiffCard(
                     diff: diff,
+                    isBusy: isBusy,
                     onDefer: diff.kind == DiffKind.deferred
                         ? null
                         : () => controller.deferTaskInProposal(diff.taskId),
                   ),
                   const SizedBox(height: 8),
                 ],
+              if (unchangedEntries.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                Text(
+                  'Unchanged Scheduled Tasks (${unchangedEntries.length})',
+                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                ),
+                const SizedBox(height: 8),
+                for (final entry in unchangedEntries) ...[
+                  Card(
+                    margin: EdgeInsets.zero,
+                    child: Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  entry.$2,
+                                  style: Theme.of(context).textTheme.titleSmall,
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  entry.$3,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodySmall
+                                      ?.copyWith(
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .onSurfaceVariant,
+                                      ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          TextButton.icon(
+                            onPressed: isBusy
+                                ? null
+                                : () =>
+                                    controller.deferTaskInProposal(entry.$1),
+                            icon: const Icon(
+                              Icons.pause_circle_outline,
+                              size: 18,
+                            ),
+                            label: const Text('Defer'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+              ],
             ],
           ),
         ),
@@ -116,9 +196,9 @@ class _WarningsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    final ext = Theme.of(context).extension<SequencerColors>()!;
     return Card(
-      color: Colors.amber.withValues(alpha: 0.12),
+      color: ext.warningContainer,
       child: Padding(
         padding: const EdgeInsets.all(14),
         child: Column(
@@ -126,12 +206,13 @@ class _WarningsCard extends StatelessWidget {
           children: [
             Row(
               children: [
-                Icon(Icons.warning_amber_rounded, color: Colors.amber.shade800),
+                Icon(Icons.warning_amber_rounded, color: ext.warning),
                 const SizedBox(width: 8),
                 Text(
                   'Scheduling Warnings (${warnings.length})',
                   style: Theme.of(context).textTheme.titleSmall?.copyWith(
                         fontWeight: FontWeight.bold,
+                        color: ext.onWarningContainer,
                       ),
                 ),
               ],
@@ -143,7 +224,7 @@ class _WarningsCard extends StatelessWidget {
                 child: Text(
                   '• ${w.taskDescription}: ${w.message}',
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: cs.onSurface,
+                        color: ext.onWarningContainer,
                       ),
                 ),
               ),
@@ -156,15 +237,20 @@ class _WarningsCard extends StatelessWidget {
 
 class _DiffCard extends StatelessWidget {
   final ScheduleDiff diff;
+  final bool isBusy;
   final VoidCallback? onDefer;
 
-  const _DiffCard({required this.diff, this.onDefer});
+  const _DiffCard({
+    required this.diff,
+    required this.isBusy,
+    this.onDefer,
+  });
 
-  (String label, Color color) _badge(ColorScheme cs) {
+  (String label, Color color) _badge(ColorScheme cs, SequencerColors ext) {
     return switch (diff.kind) {
-      DiffKind.added => ('ADDED', Colors.green.shade700),
+      DiffKind.added => ('ADDED', ext.success),
       DiffKind.moved => ('MOVED', cs.primary),
-      DiffKind.resizedOrSplit => ('SPLIT', Colors.orange.shade700),
+      DiffKind.resizedOrSplit => ('SPLIT', ext.warning),
       DiffKind.deferred => ('DEFERRED', cs.error),
     };
   }
@@ -172,7 +258,8 @@ class _DiffCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final (label, color) = _badge(cs);
+    final ext = Theme.of(context).extension<SequencerColors>()!;
+    final (label, color) = _badge(cs, ext);
 
     return Card(
       margin: EdgeInsets.zero,
@@ -234,7 +321,7 @@ class _DiffCard extends StatelessWidget {
             ),
             if (onDefer != null)
               TextButton.icon(
-                onPressed: onDefer,
+                onPressed: isBusy ? null : onDefer,
                 icon: const Icon(Icons.pause_circle_outline, size: 18),
                 label: const Text('Defer'),
               ),

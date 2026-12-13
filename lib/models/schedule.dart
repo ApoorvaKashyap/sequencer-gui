@@ -101,7 +101,7 @@ class CivilDateTime implements Comparable<CivilDateTime> {
       }
       candidate = candidate.addMinutes(5);
     }
-    return DateTime.now().toUtc().toIso8601String();
+    return '${formatIso()}+00:00';
   }
 
   @override
@@ -166,6 +166,30 @@ class ScheduledSlot {
           clearGcalEventId ? null : (gcalEventId ?? this.gcalEventId),
       hasSoftWarning: hasSoftWarning ?? this.hasSoftWarning,
       warningReason: warningReason ?? this.warningReason,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'task_id': taskId,
+        'start_time': startTime.formatIso(),
+        'end_time': endTime.formatIso(),
+        'chunk_index': chunkIndex,
+        'gcal_event_id': gcalEventId,
+        'has_soft_warning': hasSoftWarning,
+        'warning_reason': warningReason,
+      };
+
+  factory ScheduledSlot.fromJson(Map<String, dynamic> json) {
+    return ScheduledSlot(
+      id: json['id'] as String,
+      taskId: json['task_id'] as String,
+      startTime: CivilDateTime.parseIso(json['start_time'] as String),
+      endTime: CivilDateTime.parseIso(json['end_time'] as String),
+      chunkIndex: (json['chunk_index'] as num).toInt(),
+      gcalEventId: json['gcal_event_id'] as String?,
+      hasSoftWarning: (json['has_soft_warning'] as bool?) ?? false,
+      warningReason: json['warning_reason'] as String?,
     );
   }
 

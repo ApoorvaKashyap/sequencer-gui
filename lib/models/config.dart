@@ -88,6 +88,11 @@ class TimeSlotConfig {
     try {
       final s = ClockTime.parseHhMm(start);
       final e = ClockTime.parseHhMm(end);
+      if (s == e) {
+        throw ConfigValidationException(
+          "Start and end times cannot be identical in slot '$name'",
+        );
+      }
       return (s, e);
     } on TaskParseException catch (e) {
       throw ConfigValidationException(
@@ -135,7 +140,7 @@ class TimeSlotConfig {
     };
   }
 
-  Map<String, dynamic> toTomlMap() => {
+  Map<String, dynamic> toJson() => {
         'name': name,
         'days': days,
         'start': start,
@@ -146,83 +151,99 @@ class TimeSlotConfig {
         'strictness': strictness.wireValue,
       };
 
-  factory TimeSlotConfig.fromTomlMap(Map<String, dynamic> map) {
-    final name = map['name'] as String?;
-    final days = map['days'] as String?;
-    final start = map['start'] as String?;
-    final end = map['end'] as String?;
+  factory TimeSlotConfig.fromJson(Map<String, dynamic> map) {
+    final name = _expectString(map['name'], 'time_slots[].name');
+    final days = _expectString(map['days'], 'time_slots[].days');
+    final start = _expectString(map['start'], 'time_slots[].start');
+    final end = _expectString(map['end'], 'time_slots[].end');
     if (name == null || days == null || start == null || end == null) {
       throw const ConfigValidationException(
         'Time slot missing required fields (name, days, start, end)',
       );
     }
+    final rawContext = _expectString(
+      map['context_filter'],
+      'time_slots[].context_filter',
+    )?.trim();
     return TimeSlotConfig(
       name: sanitizeText(name).trim(),
       days: days.trim(),
       start: start.trim(),
       end: end.trim(),
-      slotType: SlotType.fromWire(map['slot_type'] as String?),
-      contextFilter: (map['context_filter'] as String?)?.trim(),
-      strictness: Strictness.fromWire(map['strictness'] as String?),
+      slotType: SlotType.fromWire(
+        _expectString(map['slot_type'], 'time_slots[].slot_type'),
+      ),
+      contextFilter:
+          (rawContext == null || rawContext.isEmpty) ? null : rawContext,
+      strictness: Strictness.fromWire(
+        _expectString(map['strictness'], 'time_slots[].strictness'),
+      ),
     );
   }
 }
 
+String? _expectString(Object? value, String field) {
+  if (value == null) return null;
+  if (value is String) return value;
+  throw ConfigValidationException("Expected string for '$field'");
+}
+
+int? _expectInt(Object? value, String field) {
+  if (value == null) return null;
+  if (value is int) return value;
+  throw ConfigValidationException("Expected integer for '$field'");
+}
+
+bool? _expectBool(Object? value, String field) {
+  if (value == null) return null;
+  if (value is bool) return value;
+  throw ConfigValidationException("Expected boolean for '$field'");
+}
+
 class GeneralConfig {
-  final String databasePath;
   final int defaultMinChunkMinutes;
   final int defaultBufferMinutes;
-  final bool autoScheduleOnCli;
 
   const GeneralConfig({
-    required this.databasePath,
     required this.defaultMinChunkMinutes,
     required this.defaultBufferMinutes,
-    required this.autoScheduleOnCli,
   });
 
-  factory GeneralConfig.defaults({String databasePath = 'sequencer.db'}) =>
-      GeneralConfig(
-        databasePath: databasePath,
+  factory GeneralConfig.defaults() => const GeneralConfig(
         defaultMinChunkMinutes: 15,
         defaultBufferMinutes: 5,
-        autoScheduleOnCli: true,
       );
 
   GeneralConfig copyWith({
-    String? databasePath,
     int? defaultMinChunkMinutes,
     int? defaultBufferMinutes,
-    bool? autoScheduleOnCli,
   }) {
     return GeneralConfig(
-      databasePath: databasePath ?? this.databasePath,
       defaultMinChunkMinutes:
           defaultMinChunkMinutes ?? this.defaultMinChunkMinutes,
       defaultBufferMinutes: defaultBufferMinutes ?? this.defaultBufferMinutes,
-      autoScheduleOnCli: autoScheduleOnCli ?? this.autoScheduleOnCli,
     );
   }
 
-  Map<String, dynamic> toTomlMap() => {
-        'database_path': databasePath,
+  Map<String, dynamic> toJson() => {
         'default_min_chunk_minutes': defaultMinChunkMinutes,
         'default_buffer_minutes': defaultBufferMinutes,
-        'auto_schedule_on_cli': autoScheduleOnCli,
       };
 
-  factory GeneralConfig.fromTomlMap(Map<String, dynamic>? map) {
+  factory GeneralConfig.fromJson(Map<String, dynamic>? map) {
     final d = GeneralConfig.defaults();
     if (map == null) return d;
     return GeneralConfig(
-      databasePath: (map['database_path'] as String?) ?? d.databasePath,
-      defaultMinChunkMinutes:
-          (map['default_min_chunk_minutes'] as int?) ??
-              d.defaultMinChunkMinutes,
-      defaultBufferMinutes:
-          (map['default_buffer_minutes'] as int?) ?? d.defaultBufferMinutes,
-      autoScheduleOnCli:
-          (map['auto_schedule_on_cli'] as bool?) ?? d.autoScheduleOnCli,
+      defaultMinChunkMinutes: _expectInt(
+            map['default_min_chunk_minutes'],
+            'general.default_min_chunk_minutes',
+          ) ??
+          d.defaultMinChunkMinutes,
+      defaultBufferMinutes: _expectInt(
+            map['default_buffer_minutes'],
+            'general.default_buffer_minutes',
+          ) ??
+          d.defaultBufferMinutes,
     );
   }
 }
@@ -231,8 +252,6 @@ class GoogleCalendarConfig {
   final bool enabled;
   final String targetCalendarId;
   final List<String> readCalendarIds;
-  final String credentialsPath;
-  final String tokenPath;
   final String ownershipMarker;
   final bool importCalendarTasks;
 
@@ -240,22 +259,14 @@ class GoogleCalendarConfig {
     required this.enabled,
     required this.targetCalendarId,
     required this.readCalendarIds,
-    required this.credentialsPath,
-    required this.tokenPath,
     required this.ownershipMarker,
     required this.importCalendarTasks,
   });
 
-  factory GoogleCalendarConfig.defaults({
-    String credentialsPath = 'credentials.json',
-    String tokenPath = 'token.json',
-  }) =>
-      GoogleCalendarConfig(
+  factory GoogleCalendarConfig.defaults() => const GoogleCalendarConfig(
         enabled: false,
         targetCalendarId: 'primary',
-        readCalendarIds: const ['primary'],
-        credentialsPath: credentialsPath,
-        tokenPath: tokenPath,
+        readCalendarIds: ['primary'],
         ownershipMarker: '[sequencer]',
         importCalendarTasks: false,
       );
@@ -264,8 +275,6 @@ class GoogleCalendarConfig {
     bool? enabled,
     String? targetCalendarId,
     List<String>? readCalendarIds,
-    String? credentialsPath,
-    String? tokenPath,
     String? ownershipMarker,
     bool? importCalendarTasks,
   }) {
@@ -273,43 +282,56 @@ class GoogleCalendarConfig {
       enabled: enabled ?? this.enabled,
       targetCalendarId: targetCalendarId ?? this.targetCalendarId,
       readCalendarIds: readCalendarIds ?? this.readCalendarIds,
-      credentialsPath: credentialsPath ?? this.credentialsPath,
-      tokenPath: tokenPath ?? this.tokenPath,
       ownershipMarker: ownershipMarker ?? this.ownershipMarker,
       importCalendarTasks:
           importCalendarTasks ?? this.importCalendarTasks,
     );
   }
 
-  Map<String, dynamic> toTomlMap() => {
+  Map<String, dynamic> toJson() => {
         'enabled': enabled,
         'target_calendar_id': targetCalendarId,
         'read_calendar_ids': readCalendarIds,
-        'credentials_path': credentialsPath,
-        'token_path': tokenPath,
         'ownership_marker': ownershipMarker,
         'import_calendar_tasks': importCalendarTasks,
       };
 
-  factory GoogleCalendarConfig.fromTomlMap(Map<String, dynamic>? map) {
+  factory GoogleCalendarConfig.fromJson(Map<String, dynamic>? map) {
     final d = GoogleCalendarConfig.defaults();
     if (map == null) return d;
     final rawReadIds = map['read_calendar_ids'];
-    final readIds = rawReadIds is List
-        ? rawReadIds.map((e) => e.toString()).toList()
-        : d.readCalendarIds;
+    final List<String> readIds;
+    if (rawReadIds == null) {
+      readIds = d.readCalendarIds;
+    } else if (rawReadIds is List) {
+      readIds = rawReadIds
+          .map((e) => e.toString().trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
+    } else {
+      throw const ConfigValidationException(
+        "Expected list for 'google_calendar.read_calendar_ids'",
+      );
+    }
     return GoogleCalendarConfig(
-      enabled: (map['enabled'] as bool?) ?? d.enabled,
-      targetCalendarId:
-          (map['target_calendar_id'] as String?) ?? d.targetCalendarId,
+      enabled:
+          _expectBool(map['enabled'], 'google_calendar.enabled') ?? d.enabled,
+      targetCalendarId: _expectString(
+            map['target_calendar_id'],
+            'google_calendar.target_calendar_id',
+          ) ??
+          d.targetCalendarId,
       readCalendarIds: readIds,
-      credentialsPath:
-          (map['credentials_path'] as String?) ?? d.credentialsPath,
-      tokenPath: (map['token_path'] as String?) ?? d.tokenPath,
-      ownershipMarker:
-          (map['ownership_marker'] as String?) ?? d.ownershipMarker,
-      importCalendarTasks:
-          (map['import_calendar_tasks'] as bool?) ?? d.importCalendarTasks,
+      ownershipMarker: _expectString(
+            map['ownership_marker'],
+            'google_calendar.ownership_marker',
+          ) ??
+          d.ownershipMarker,
+      importCalendarTasks: _expectBool(
+            map['import_calendar_tasks'],
+            'google_calendar.import_calendar_tasks',
+          ) ??
+          d.importCalendarTasks,
     );
   }
 }
@@ -325,17 +347,9 @@ class AppConfig {
     required this.timeSlots,
   });
 
-  factory AppConfig.defaults({
-    String databasePath = 'sequencer.db',
-    String credentialsPath = 'credentials.json',
-    String tokenPath = 'token.json',
-  }) =>
-      AppConfig(
-        general: GeneralConfig.defaults(databasePath: databasePath),
-        googleCalendar: GoogleCalendarConfig.defaults(
-          credentialsPath: credentialsPath,
-          tokenPath: tokenPath,
-        ),
+  factory AppConfig.defaults() => AppConfig(
+        general: GeneralConfig.defaults(),
+        googleCalendar: GoogleCalendarConfig.defaults(),
         timeSlots: defaultTimeSlots(),
       );
 
@@ -400,31 +414,49 @@ class AppConfig {
     }
   }
 
-  Map<String, dynamic> toTomlMap() => {
-        'general': general.toTomlMap(),
-        'google_calendar': googleCalendar.toTomlMap(),
-        'time_slots': timeSlots.map((s) => s.toTomlMap()).toList(),
+  Map<String, dynamic> toJson() => {
+        'general': general.toJson(),
+        'google_calendar': googleCalendar.toJson(),
+        'time_slots': timeSlots.map((s) => s.toJson()).toList(),
       };
 
-  factory AppConfig.fromTomlMap(Map<String, dynamic> map) {
-    final generalMap = map['general'] as Map<String, dynamic>?;
-    final gcalMap = map['google_calendar'] as Map<String, dynamic>?;
+  factory AppConfig.fromJson(Map<String, dynamic> map) {
+    final rawGeneral = map['general'];
+    if (rawGeneral != null && rawGeneral is! Map<String, dynamic>) {
+      throw const ConfigValidationException("Expected object for 'general'");
+    }
+    final rawGcal = map['google_calendar'];
+    if (rawGcal != null && rawGcal is! Map<String, dynamic>) {
+      throw const ConfigValidationException(
+        "Expected object for 'google_calendar'",
+      );
+    }
+    final generalMap = rawGeneral as Map<String, dynamic>?;
+    final gcalMap = rawGcal as Map<String, dynamic>?;
     final rawSlots = map['time_slots'];
     final slots = <TimeSlotConfig>[];
+    if (rawSlots != null && rawSlots is! List) {
+      throw const ConfigValidationException(
+        "Expected list for 'time_slots'",
+      );
+    }
     if (rawSlots is List) {
       for (final item in rawSlots) {
         if (item is Map<String, dynamic>) {
-          slots.add(TimeSlotConfig.fromTomlMap(item));
+          slots.add(TimeSlotConfig.fromJson(item));
+        } else {
+          throw const ConfigValidationException(
+            "Each entry in 'time_slots' must be an object",
+          );
         }
       }
     }
     final cfg = AppConfig(
-      general: GeneralConfig.fromTomlMap(generalMap),
-      googleCalendar: GoogleCalendarConfig.fromTomlMap(gcalMap),
+      general: GeneralConfig.fromJson(generalMap),
+      googleCalendar: GoogleCalendarConfig.fromJson(gcalMap),
       timeSlots: slots,
     );
     cfg.validate();
     return cfg;
   }
 }
-

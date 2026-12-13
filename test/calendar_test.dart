@@ -116,8 +116,8 @@ void main() {
       final dir = await Directory.systemTemp.createTemp('seq_cred_test_');
       try {
         final credPath = p.join(dir.path, 'credentials.json');
-        final cfg = GoogleCalendarConfig.defaults(credentialsPath: credPath);
-        final svc = GoogleCalendarService(cfg);
+        final cfg = GoogleCalendarConfig.defaults();
+        final svc = GoogleCalendarService(cfg, storageDirOverride: dir.path);
 
         expect(await svc.hasClientCredentials(), isFalse);
         await svc.saveClientCredentials(
@@ -143,6 +143,70 @@ void main() {
       } finally {
         await dir.delete(recursive: true);
       }
+    });
+
+    test('handles all-day blocks and ignores transparent or declined events', () {
+      final cfg = GoogleCalendarConfig.defaults().copyWith(enabled: true);
+      final protectedBlocks = <ProtectedBlock>[];
+      final importedTasks = <Task>[];
+      final ownedEvents = <String, OwnedGcalEvent>{};
+
+      // All-day PTO event
+      GoogleCalendarService.classifyEvent(
+        config: cfg,
+        isTargetCalendar: true,
+        eventJson: {
+          'id': 'allday-1',
+          'status': 'confirmed',
+          'summary': 'Out of Office',
+          'start': {'date': '2026-12-10'},
+          'end': {'date': '2026-12-11'},
+        },
+        protectedBlocks: protectedBlocks,
+        importedTasks: importedTasks,
+        ownedEvents: ownedEvents,
+      );
+
+      // Transparent (Free) event
+      GoogleCalendarService.classifyEvent(
+        config: cfg,
+        isTargetCalendar: true,
+        eventJson: {
+          'id': 'free-1',
+          'status': 'confirmed',
+          'transparency': 'transparent',
+          'summary': 'Optional Info Session',
+          'start': {'dateTime': '2026-12-10T10:00:00Z'},
+          'end': {'dateTime': '2026-12-10T11:00:00Z'},
+        },
+        protectedBlocks: protectedBlocks,
+        importedTasks: importedTasks,
+        ownedEvents: ownedEvents,
+      );
+
+      // Declined event
+      GoogleCalendarService.classifyEvent(
+        config: cfg,
+        isTargetCalendar: true,
+        eventJson: {
+          'id': 'declined-1',
+          'status': 'confirmed',
+          'summary': 'Declined Meeting',
+          'start': {'dateTime': '2026-12-10T12:00:00Z'},
+          'end': {'dateTime': '2026-12-10T13:00:00Z'},
+          'attendees': [
+            {'self': true, 'responseStatus': 'declined'},
+          ],
+        },
+        protectedBlocks: protectedBlocks,
+        importedTasks: importedTasks,
+        ownedEvents: ownedEvents,
+      );
+
+      expect(protectedBlocks.length, 1);
+      expect(protectedBlocks.single.title, 'Out of Office');
+      expect(protectedBlocks.single.startTime, CivilDateTime(2026, 12, 10, 0, 0));
+      expect(protectedBlocks.single.endTime, CivilDateTime(2026, 12, 11, 0, 0));
     });
   });
 }

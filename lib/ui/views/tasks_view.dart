@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../models/task.dart';
 import '../../state/app_controller.dart';
+import '../theme/sequencer_theme.dart';
 
 class TasksView extends StatefulWidget {
   final AppController controller;
@@ -18,7 +19,26 @@ class TasksView extends StatefulWidget {
 }
 
 class _TasksViewState extends State<TasksView> {
+  final _searchController = TextEditingController();
   String _searchQuery = '';
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _completeTask(Task task) async {
+    try {
+      await widget.controller.completeTask(task);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to complete task: $e')),
+        );
+      }
+    }
+  }
 
   Future<void> _confirmDelete(Task task) async {
     final confirmed = await showDialog<bool>(
@@ -45,13 +65,22 @@ class _TasksViewState extends State<TasksView> {
       ),
     );
     if (confirmed == true) {
-      await widget.controller.deleteTask(task);
+      try {
+        await widget.controller.deleteTask(task);
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Failed to delete task: $e')),
+          );
+        }
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final tasks = widget.controller.tasks;
+    final isBusy = widget.controller.isBusy;
     final filtered = _searchQuery.trim().isEmpty
         ? tasks
         : tasks.where((t) {
@@ -68,18 +97,29 @@ class _TasksViewState extends State<TasksView> {
             children: [
               Expanded(
                 child: TextField(
-                  decoration: const InputDecoration(
-                    prefixIcon: Icon(Icons.search),
+                  controller: _searchController,
+                  decoration: InputDecoration(
+                    prefixIcon: const Icon(Icons.search),
                     hintText: 'Filter tasks, +projects, @contexts...',
-                    border: OutlineInputBorder(),
+                    border: const OutlineInputBorder(),
                     isDense: true,
+                    suffixIcon: _searchQuery.isNotEmpty
+                        ? IconButton(
+                            tooltip: 'Clear filter',
+                            onPressed: () {
+                              _searchController.clear();
+                              setState(() => _searchQuery = '');
+                            },
+                            icon: const Icon(Icons.clear, size: 18),
+                          )
+                        : null,
                   ),
                   onChanged: (v) => setState(() => _searchQuery = v),
                 ),
               ),
               const SizedBox(width: 12),
               FilledButton.icon(
-                onPressed: widget.onAddTask,
+                onPressed: isBusy ? null : widget.onAddTask,
                 icon: const Icon(Icons.add),
                 label: const Text('Add Task'),
               ),
@@ -115,7 +155,8 @@ class _TasksViewState extends State<TasksView> {
                     final task = filtered[idx];
                     return _TaskCard(
                       task: task,
-                      onComplete: () => widget.controller.completeTask(task),
+                      isBusy: isBusy,
+                      onComplete: () => _completeTask(task),
                       onDelete: () => _confirmDelete(task),
                     );
                   },
@@ -128,19 +169,21 @@ class _TasksViewState extends State<TasksView> {
 
 class _TaskCard extends StatelessWidget {
   final Task task;
+  final bool isBusy;
   final VoidCallback onComplete;
   final VoidCallback onDelete;
 
   const _TaskCard({
     required this.task,
+    required this.isBusy,
     required this.onComplete,
     required this.onDelete,
   });
 
-  Color _priorityColor(ColorScheme cs) {
+  Color _priorityColor(ColorScheme cs, SequencerColors ext) {
     return switch (task.priority) {
       'A' => cs.error,
-      'B' => Colors.amber.shade700,
+      'B' => ext.warning,
       'C' => cs.primary,
       _ => cs.outline,
     };
@@ -149,7 +192,8 @@ class _TaskCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final prioColor = _priorityColor(cs);
+    final ext = Theme.of(context).extension<SequencerColors>()!;
+    final prioColor = _priorityColor(cs, ext);
 
     return Card(
       margin: EdgeInsets.zero,
@@ -208,6 +252,11 @@ class _TaskCard extends StatelessWidget {
                         const _MetaBadge(
                           icon: Icons.lock_clock_outlined,
                           label: 'Atomic',
+                        )
+                      else if (task.minChunkMinutes != null)
+                        _MetaBadge(
+                          icon: Icons.view_stream_outlined,
+                          label: 'Min ${task.minChunkMinutes}m',
                         ),
                       for (final p in task.projects)
                         Chip(
@@ -229,12 +278,12 @@ class _TaskCard extends StatelessWidget {
             const SizedBox(width: 8),
             IconButton(
               tooltip: 'Mark completed',
-              onPressed: onComplete,
+              onPressed: isBusy ? null : onComplete,
               icon: Icon(Icons.check_circle_outline, color: cs.primary),
             ),
             IconButton(
               tooltip: 'Delete task',
-              onPressed: onDelete,
+              onPressed: isBusy ? null : onDelete,
               icon: Icon(Icons.delete_outline, color: cs.error),
             ),
           ],

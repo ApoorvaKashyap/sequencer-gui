@@ -15,6 +15,7 @@ class _AddTaskDialogState extends State<AddTaskDialog>
   final _rawController = TextEditingController();
   final _descController = TextEditingController();
   final _durController = TextEditingController(text: '30m');
+  final _minChunkController = TextEditingController();
   final _projectsController = TextEditingController();
   final _contextsController = TextEditingController();
   final _windowController = TextEditingController();
@@ -24,7 +25,8 @@ class _AddTaskDialogState extends State<AddTaskDialog>
   bool _isSplittable = true;
 
   Task? _previewTask;
-  String? _previewError;
+  String? _rawError;
+  String? _formError;
 
   @override
   void initState() {
@@ -39,6 +41,7 @@ class _AddTaskDialogState extends State<AddTaskDialog>
     _rawController.dispose();
     _descController.dispose();
     _durController.dispose();
+    _minChunkController.dispose();
     _projectsController.dispose();
     _contextsController.dispose();
     _windowController.dispose();
@@ -46,24 +49,29 @@ class _AddTaskDialogState extends State<AddTaskDialog>
   }
 
   void _updateRawPreview() {
+    if (!mounted) return;
     final text = _rawController.text.trim();
     if (text.isEmpty) {
       setState(() {
         _previewTask = null;
-        _previewError = null;
+        _rawError = null;
       });
       return;
     }
     try {
-      final parsed = Task.parseTodoLine(text, TaskSource.gui);
+      final parsed = Task.parseTodoLine(
+        text,
+        TaskSource.gui,
+        allowCompleted: false,
+      );
       setState(() {
         _previewTask = parsed;
-        _previewError = null;
+        _rawError = null;
       });
     } on TaskParseException catch (e) {
       setState(() {
         _previewTask = null;
-        _previewError = e.message;
+        _rawError = e.message;
       });
     }
   }
@@ -71,9 +79,41 @@ class _AddTaskDialogState extends State<AddTaskDialog>
   String? _buildStructuredLine() {
     final desc = sanitizeText(_descController.text).trim();
     if (desc.isEmpty) {
-      setState(() => _previewError = 'Task description cannot be empty');
+      setState(() => _formError = 'Task description cannot be empty');
       return null;
     }
+
+    final durCompact = _durController.text.replaceAll(RegExp(r'\s+'), '');
+    if (durCompact.isNotEmpty) {
+      try {
+        Task.parseDurationMinutes(durCompact);
+      } on TaskParseException catch (e) {
+        setState(() => _formError = e.message);
+        return null;
+      }
+    }
+
+    final minChunkCompact =
+        _minChunkController.text.replaceAll(RegExp(r'\s+'), '');
+    if (_isSplittable && minChunkCompact.isNotEmpty) {
+      try {
+        Task.parseDurationMinutes(minChunkCompact);
+      } on TaskParseException catch (e) {
+        setState(() => _formError = e.message);
+        return null;
+      }
+    }
+
+    final winCompact = _windowController.text.replaceAll(RegExp(r'\s+'), '');
+    if (winCompact.isNotEmpty) {
+      try {
+        Task.parseTodoLine('task window:$winCompact', TaskSource.gui);
+      } on TaskParseException catch (e) {
+        setState(() => _formError = e.message);
+        return null;
+      }
+    }
+
     final parts = <String>[];
     if (_priority != null) parts.add('($_priority)');
     parts.add(desc);
@@ -89,24 +129,25 @@ class _AddTaskDialogState extends State<AddTaskDialog>
     if (_dueDate != null) {
       parts.add('due:${_dueDate!.formatIso()}');
     }
-    final dur = _durController.text.trim();
-    if (dur.isNotEmpty) {
-      parts.add('dur:$dur');
+    if (durCompact.isNotEmpty) {
+      parts.add('dur:$durCompact');
     }
     if (!_isSplittable) {
       parts.add('split:no');
+    } else if (minChunkCompact.isNotEmpty) {
+      parts.add('minchunk:$minChunkCompact');
     }
-    final win = _windowController.text.trim();
-    if (win.isNotEmpty) {
-      parts.add('window:$win');
+    if (winCompact.isNotEmpty) {
+      parts.add('window:$winCompact');
     }
 
     final line = parts.join(' ');
     try {
-      Task.parseTodoLine(line, TaskSource.gui);
+      Task.parseTodoLine(line, TaskSource.gui, allowCompleted: false);
+      setState(() => _formError = null);
       return line;
     } on TaskParseException catch (e) {
-      setState(() => _previewError = e.message);
+      setState(() => _formError = e.message);
       return null;
     }
   }
@@ -115,14 +156,14 @@ class _AddTaskDialogState extends State<AddTaskDialog>
     if (_tabController.index == 0) {
       final raw = _rawController.text.trim();
       if (raw.isEmpty) {
-        setState(() => _previewError = 'Task line cannot be empty');
+        setState(() => _rawError = 'Task line cannot be empty');
         return;
       }
       try {
-        Task.parseTodoLine(raw, TaskSource.gui);
+        Task.parseTodoLine(raw, TaskSource.gui, allowCompleted: false);
         Navigator.of(context).pop(raw);
       } on TaskParseException catch (e) {
-        setState(() => _previewError = e.message);
+        setState(() => _rawError = e.message);
       }
     } else {
       final line = _buildStructuredLine();
@@ -168,165 +209,203 @@ class _AddTaskDialogState extends State<AddTaskDialog>
             ),
             const SizedBox(height: 16),
             SizedBox(
-              height: 290,
+              height: 320,
               child: TabBarView(
                 controller: _tabController,
                 children: [
                   // Tab 1: Raw todo.txt
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      TextField(
-                        controller: _rawController,
-                        autofocus: true,
-                        maxLength: 512,
+                  SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        TextField(
+                          controller: _rawController,
+                          autofocus: true,
+                          maxLength: 512,
+                          decoration: const InputDecoration(
+                            labelText: 'Extended todo.txt line',
+                            hintText:
+                                '(A) Write report +work @office dur:2h due:2026-12-31 split:yes',
+                            border: OutlineInputBorder(),
+                          ),
+                          onSubmitted: (_) => _submit(),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          'Supported tags: (A)-(Z), +project, @context, dur:90m/2h, due:YYYY-MM-DD, split:yes/no, minchunk:15m, window:HH:MM-HH:MM',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        if (_rawError != null)
+                          Text(
+                            _rawError!,
+                            style: TextStyle(color: theme.colorScheme.error),
+                          )
+                        else if (_previewTask != null)
+                          _TaskParsePreview(task: _previewTask!),
+                      ],
+                    ),
+                  ),
+                  // Tab 2: Structured Form
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final isCompact = constraints.maxWidth < 400;
+                      final priorityField = DropdownButtonFormField<String?>(
+                        initialValue: _priority,
                         decoration: const InputDecoration(
-                          labelText: 'Extended todo.txt line',
-                          hintText:
-                              '(A) Write report +work @office dur:2h due:2026-12-31 split:yes',
+                          labelText: 'Priority',
+                          border: OutlineInputBorder(),
+                        ),
+                        items: [
+                          const DropdownMenuItem<String?>(
+                            value: null,
+                            child: Text('None'),
+                          ),
+                          for (var c = 65; c <= 90; c++)
+                            DropdownMenuItem<String?>(
+                              value: String.fromCharCode(c),
+                              child: Text('(${String.fromCharCode(c)})'),
+                            ),
+                        ],
+                        onChanged: (val) => setState(() => _priority = val),
+                      );
+                      final durField = TextField(
+                        controller: _durController,
+                        decoration: const InputDecoration(
+                          labelText: 'Duration (e.g. 90m, 2h)',
                           border: OutlineInputBorder(),
                         ),
                         onSubmitted: (_) => _submit(),
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'Supported tags: (A)-(Z), +project, @context, dur:90m/2h, due:YYYY-MM-DD, split:yes/no, minchunk:15m, window:HH:MM-HH:MM',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
+                      );
+                      final projectsField = TextField(
+                        controller: _projectsController,
+                        decoration: const InputDecoration(
+                          labelText: 'Projects (+work, +q4)',
+                          border: OutlineInputBorder(),
                         ),
-                      ),
-                      const SizedBox(height: 12),
-                      if (_previewError != null)
-                        Text(
-                          _previewError!,
-                          style: TextStyle(color: theme.colorScheme.error),
-                        )
-                      else if (_previewTask != null)
-                        _TaskParsePreview(task: _previewTask!),
-                    ],
-                  ),
-                  // Tab 2: Structured Form
-                  SingleChildScrollView(
-                    child: Column(
-                      children: [
-                        TextField(
-                          controller: _descController,
-                          decoration: const InputDecoration(
-                            labelText: 'Description *',
-                            border: OutlineInputBorder(),
+                      );
+                      final contextsField = TextField(
+                        controller: _contextsController,
+                        decoration: const InputDecoration(
+                          labelText: 'Contexts (@office, @home)',
+                          border: OutlineInputBorder(),
+                        ),
+                      );
+                      final dueDateRow = Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: _pickDueDate,
+                              icon: const Icon(Icons.calendar_today, size: 18),
+                              label: Text(
+                                _dueDate == null
+                                    ? 'Set Due Date'
+                                    : 'Due: ${_dueDate!.formatIso()}',
+                              ),
+                            ),
                           ),
+                          if (_dueDate != null)
+                            IconButton(
+                              tooltip: 'Clear due date',
+                              onPressed: () => setState(() => _dueDate = null),
+                              icon: const Icon(Icons.clear),
+                            ),
+                        ],
+                      );
+                      final windowField = TextField(
+                        controller: _windowController,
+                        decoration: const InputDecoration(
+                          labelText: 'Window (09:00-17:00)',
+                          border: OutlineInputBorder(),
                         ),
-                        const SizedBox(height: 12),
-                        Row(
+                      );
+
+                      return SingleChildScrollView(
+                        child: Column(
                           children: [
-                            Expanded(
-                              child: DropdownButtonFormField<String?>(
-                                initialValue: _priority,
-                                decoration: const InputDecoration(
-                                  labelText: 'Priority',
-                                  border: OutlineInputBorder(),
-                                ),
-                                items: [
-                                  const DropdownMenuItem<String?>(
-                                    value: null,
-                                    child: Text('None'),
-                                  ),
-                                  for (var c = 65; c <= 90; c++)
-                                    DropdownMenuItem<String?>(
-                                      value: String.fromCharCode(c),
-                                      child: Text('(${String.fromCharCode(c)})'),
-                                    ),
+                            TextField(
+                              controller: _descController,
+                              decoration: const InputDecoration(
+                                labelText: 'Description *',
+                                border: OutlineInputBorder(),
+                              ),
+                              onSubmitted: (_) => _submit(),
+                            ),
+                            const SizedBox(height: 12),
+                            if (isCompact) ...[
+                              priorityField,
+                              const SizedBox(height: 12),
+                              durField,
+                            ] else
+                              Row(
+                                children: [
+                                  Expanded(child: priorityField),
+                                  const SizedBox(width: 12),
+                                  Expanded(child: durField),
                                 ],
-                                onChanged: (val) =>
-                                    setState(() => _priority = val),
                               ),
+                            const SizedBox(height: 12),
+                            if (isCompact) ...[
+                              projectsField,
+                              const SizedBox(height: 12),
+                              contextsField,
+                            ] else
+                              Row(
+                                children: [
+                                  Expanded(child: projectsField),
+                                  const SizedBox(width: 12),
+                                  Expanded(child: contextsField),
+                                ],
+                              ),
+                            const SizedBox(height: 12),
+                            if (isCompact) ...[
+                              dueDateRow,
+                              const SizedBox(height: 12),
+                              windowField,
+                            ] else
+                              Row(
+                                children: [
+                                  Expanded(child: dueDateRow),
+                                  const SizedBox(width: 12),
+                                  Expanded(child: windowField),
+                                ],
+                              ),
+                            const SizedBox(height: 8),
+                            SwitchListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: const Text('Allow splitting across chunks'),
+                              value: _isSplittable,
+                              onChanged: (v) =>
+                                  setState(() => _isSplittable = v),
                             ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: TextField(
-                                controller: _durController,
+                            if (_isSplittable) ...[
+                              const SizedBox(height: 8),
+                              TextField(
+                                controller: _minChunkController,
                                 decoration: const InputDecoration(
-                                  labelText: 'Duration (e.g. 90m, 2h)',
+                                  labelText: 'Min chunk (optional, e.g. 15m)',
                                   border: OutlineInputBorder(),
+                                  isDense: true,
                                 ),
                               ),
-                            ),
+                            ],
+                            if (_formError != null) ...[
+                              const SizedBox(height: 8),
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  _formError!,
+                                  style:
+                                      TextStyle(color: theme.colorScheme.error),
+                                ),
+                              ),
+                            ],
                           ],
                         ),
-                        const SizedBox(height: 12),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: TextField(
-                                controller: _projectsController,
-                                decoration: const InputDecoration(
-                                  labelText: 'Projects (+work, +q4)',
-                                  border: OutlineInputBorder(),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: TextField(
-                                controller: _contextsController,
-                                decoration: const InputDecoration(
-                                  labelText: 'Contexts (@office, @home)',
-                                  border: OutlineInputBorder(),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: OutlinedButton.icon(
-                                onPressed: _pickDueDate,
-                                icon: const Icon(Icons.calendar_today, size: 18),
-                                label: Text(
-                                  _dueDate == null
-                                      ? 'Set Due Date'
-                                      : 'Due: ${_dueDate!.formatIso()}',
-                                ),
-                              ),
-                            ),
-                            if (_dueDate != null)
-                              IconButton(
-                                tooltip: 'Clear due date',
-                                onPressed: () =>
-                                    setState(() => _dueDate = null),
-                                icon: const Icon(Icons.clear),
-                              ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: TextField(
-                                controller: _windowController,
-                                decoration: const InputDecoration(
-                                  labelText: 'Window (09:00-17:00)',
-                                  border: OutlineInputBorder(),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        SwitchListTile(
-                          contentPadding: EdgeInsets.zero,
-                          title: const Text('Allow splitting across chunks'),
-                          value: _isSplittable,
-                          onChanged: (v) => setState(() => _isSplittable = v),
-                        ),
-                        if (_previewError != null)
-                          Align(
-                            alignment: Alignment.centerLeft,
-                            child: Text(
-                              _previewError!,
-                              style: TextStyle(color: theme.colorScheme.error),
-                            ),
-                          ),
-                      ],
-                    ),
+                      );
+                    },
                   ),
                 ],
               ),
@@ -376,6 +455,8 @@ class _TaskParsePreview extends StatelessWidget {
             children: [
               Chip(label: Text('${task.durationMinutes}m')),
               Chip(label: Text(task.isSplittable ? 'Splittable' : 'Atomic')),
+              if (task.minChunkMinutes != null)
+                Chip(label: Text('Min ${task.minChunkMinutes}m')),
               if (task.dueDate != null)
                 Chip(label: Text('Due ${task.dueDate!.formatIso()}')),
               if (task.preferredWindow != null)

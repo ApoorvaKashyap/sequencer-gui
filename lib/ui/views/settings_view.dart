@@ -15,8 +15,10 @@ class SettingsView extends StatefulWidget {
 
 class _SettingsViewState extends State<SettingsView> {
   late AppConfig _draft;
+  late AppConfig _lastSyncedConfig;
   late final TextEditingController _targetCalController;
   late final TextEditingController _readCalsController;
+  late final TextEditingController _markerController;
   bool _dirty = false;
 
   @override
@@ -24,28 +26,43 @@ class _SettingsViewState extends State<SettingsView> {
     super.initState();
     _targetCalController = TextEditingController();
     _readCalsController = TextEditingController();
+    _markerController = TextEditingController();
     _syncFromController();
   }
 
   @override
   void didUpdateWidget(covariant SettingsView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!_dirty) {
+    if (oldWidget.controller != widget.controller ||
+        (!_dirty && !identical(_lastSyncedConfig, widget.controller.config))) {
       _syncFromController();
+      if (oldWidget.controller != widget.controller) {
+        _dirty = false;
+      }
     }
   }
 
   void _syncFromController() {
+    _lastSyncedConfig = widget.controller.config;
     _draft = widget.controller.config;
     _targetCalController.text = _draft.googleCalendar.targetCalendarId;
     _readCalsController.text =
         _draft.googleCalendar.readCalendarIds.join(', ');
+    _markerController.text = _draft.googleCalendar.ownershipMarker;
+  }
+
+  void _discardChanges() {
+    setState(() {
+      _syncFromController();
+      _dirty = false;
+    });
   }
 
   @override
   void dispose() {
     _targetCalController.dispose();
     _readCalsController.dispose();
+    _markerController.dispose();
     super.dispose();
   }
 
@@ -55,16 +72,25 @@ class _SettingsViewState extends State<SettingsView> {
       builder: (_) => const OAuthCredentialsDialog(),
     );
     if (result == null) return false;
-    await widget.controller.saveOAuthCredentials(
-      clientId: result.clientId,
-      clientSecret: result.clientSecret,
-    );
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('OAuth credentials saved securely.')),
+    try {
+      await widget.controller.saveOAuthCredentials(
+        clientId: result.clientId,
+        clientSecret: result.clientSecret,
       );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('OAuth credentials saved securely.')),
+        );
+      }
+      return true;
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to save OAuth credentials: $e')),
+        );
+      }
+      return false;
     }
-    return true;
   }
 
   Future<void> _signInWithGoogle() async {
@@ -73,6 +99,18 @@ class _SettingsViewState extends State<SettingsView> {
       if (!configured) return;
     }
     await widget.controller.authenticateGoogleCalendar();
+  }
+
+  Future<void> _signOut() async {
+    try {
+      await widget.controller.signOutGoogleCalendar();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Sign out failed: $e')),
+        );
+      }
+    }
   }
 
   void _updateDraft(AppConfig next) {
@@ -89,30 +127,39 @@ class _SettingsViewState extends State<SettingsView> {
         .where((e) => e.isNotEmpty)
         .toList();
 
+    final marker = _markerController.text.trim();
+
     final toSave = _draft.copyWith(
       googleCalendar: _draft.googleCalendar.copyWith(
         targetCalendarId: _targetCalController.text.trim().isEmpty
             ? 'primary'
             : _targetCalController.text.trim(),
         readCalendarIds: readIds,
+        ownershipMarker: marker.isEmpty ? '[sequencer]' : marker,
       ),
     );
 
     try {
       await widget.controller.saveConfig(toSave);
       setState(() {
-        _draft = widget.controller.config;
+        _syncFromController();
         _dirty = false;
       });
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Configuration saved.')),
+          const SnackBar(content: Text('Settings saved.')),
         );
       }
     } on ConfigValidationException catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Invalid configuration: ${e.message}')),
+          SnackBar(content: Text('Invalid settings: ${e.message}')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to save settings: $e')),
         );
       }
     }
@@ -153,27 +200,49 @@ class _SettingsViewState extends State<SettingsView> {
   Widget build(BuildContext context) {
     final g = _draft.general;
     final gcal = _draft.googleCalendar;
+    final isBusy = widget.controller.isBusy;
+    final gcalSupported = widget.controller.supportsGoogleCalendar;
 
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Expanded(
-              child: Text(
-                'Config: ${widget.controller.configPath}',
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-              ),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Settings',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+                Text(
+                  gcalSupported
+                      ? 'Stored locally using platform default app storage'
+                      : 'Stored locally in browser storage',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      ),
+                ),
+              ],
             ),
-            const SizedBox(width: 12),
-            FilledButton.icon(
-              onPressed: _save,
-              icon: const Icon(Icons.save_outlined, size: 18),
-              label: Text(_dirty ? 'Save Changes *' : 'Save Config'),
+            Wrap(
+              spacing: 8,
+              children: [
+                if (_dirty)
+                  OutlinedButton(
+                    onPressed: isBusy ? null : _discardChanges,
+                    child: const Text('Reset'),
+                  ),
+                FilledButton.icon(
+                  onPressed: isBusy ? null : _save,
+                  icon: const Icon(Icons.save_outlined, size: 18),
+                  label: Text(_dirty ? 'Save Changes *' : 'Save Settings'),
+                ),
+              ],
             ),
           ],
         ),
@@ -193,7 +262,9 @@ class _SettingsViewState extends State<SettingsView> {
                   label: 'Minimum Chunk (minutes)',
                   value: g.defaultMinChunkMinutes,
                   min: 5,
+                  max: 480,
                   step: 5,
+                  enabled: !isBusy,
                   onChanged: (v) => _updateDraft(
                     _draft.copyWith(
                       general: g.copyWith(defaultMinChunkMinutes: v),
@@ -205,21 +276,12 @@ class _SettingsViewState extends State<SettingsView> {
                   label: 'Buffer Between Tasks (minutes)',
                   value: g.defaultBufferMinutes,
                   min: 0,
+                  max: 120,
                   step: 5,
+                  enabled: !isBusy,
                   onChanged: (v) => _updateDraft(
                     _draft.copyWith(
                       general: g.copyWith(defaultBufferMinutes: v),
-                    ),
-                  ),
-                ),
-                const Divider(),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Auto-schedule on CLI add'),
-                  value: g.autoScheduleOnCli,
-                  onChanged: (v) => _updateDraft(
-                    _draft.copyWith(
-                      general: g.copyWith(autoScheduleOnCli: v),
                     ),
                   ),
                 ),
@@ -239,111 +301,141 @@ class _SettingsViewState extends State<SettingsView> {
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
                 const SizedBox(height: 8),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Enable Google Calendar Sync'),
-                  value: gcal.enabled,
-                  onChanged: (v) => _updateDraft(
-                    _draft.copyWith(
-                      googleCalendar: gcal.copyWith(enabled: v),
-                    ),
+                if (!gcalSupported)
+                  Text(
+                    'Google Calendar sync and loopback OAuth2 are only supported on native Android and Linux builds.',
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                  )
+                else ...[
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Enable Google Calendar Sync'),
+                    value: gcal.enabled,
+                    onChanged: isBusy
+                        ? null
+                        : (v) => _updateDraft(
+                              _draft.copyWith(
+                                googleCalendar: gcal.copyWith(enabled: v),
+                              ),
+                            ),
                   ),
-                ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Import todo.txt events as tasks'),
-                  value: gcal.importCalendarTasks,
-                  onChanged: (v) => _updateDraft(
-                    _draft.copyWith(
-                      googleCalendar: gcal.copyWith(importCalendarTasks: v),
-                    ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Import todo.txt events as tasks'),
+                    value: gcal.importCalendarTasks,
+                    onChanged: isBusy
+                        ? null
+                        : (v) => _updateDraft(
+                              _draft.copyWith(
+                                googleCalendar:
+                                    gcal.copyWith(importCalendarTasks: v),
+                              ),
+                            ),
                   ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: _targetCalController,
-                  decoration: const InputDecoration(
-                    labelText: 'Target Calendar ID',
-                    border: OutlineInputBorder(),
-                    isDense: true,
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _targetCalController,
+                    enabled: !isBusy,
+                    decoration: const InputDecoration(
+                      labelText: 'Target Calendar ID',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    onChanged: (_) => setState(() => _dirty = true),
                   ),
-                  onChanged: (_) => setState(() => _dirty = true),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _readCalsController,
-                  decoration: const InputDecoration(
-                    labelText: 'Read Calendar IDs (comma-separated, empty = all)',
-                    border: OutlineInputBorder(),
-                    isDense: true,
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _readCalsController,
+                    enabled: !isBusy,
+                    decoration: const InputDecoration(
+                      labelText:
+                          'Read Calendar IDs (comma-separated, empty = all)',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    onChanged: (_) => setState(() => _dirty = true),
                   ),
-                  onChanged: (_) => setState(() => _dirty = true),
-                ),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    Chip(
-                      avatar: Icon(
-                        widget.controller.hasOAuthCredentials
-                            ? Icons.verified_user_outlined
-                            : Icons.key_off_outlined,
-                        size: 16,
-                      ),
-                      label: Text(
-                        widget.controller.hasOAuthCredentials
-                            ? 'OAuth Credentials: ${widget.controller.clientIdPreview ?? 'Configured'}'
-                            : 'OAuth Credentials: Not configured',
-                      ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _markerController,
+                    enabled: !isBusy,
+                    decoration: const InputDecoration(
+                      labelText: 'Ownership Marker',
+                      border: OutlineInputBorder(),
+                      isDense: true,
                     ),
-                    Chip(
-                      avatar: Icon(
-                        widget.controller.hasOAuthToken
-                            ? Icons.check_circle_outline
-                            : Icons.account_circle_outlined,
-                        size: 16,
+                    onChanged: (_) => setState(() => _dirty = true),
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      Chip(
+                        avatar: Icon(
+                          widget.controller.hasOAuthCredentials
+                              ? Icons.verified_user_outlined
+                              : Icons.key_off_outlined,
+                          size: 16,
+                        ),
+                        label: Text(
+                          widget.controller.hasOAuthCredentials
+                              ? 'OAuth Credentials: ${widget.controller.clientIdPreview ?? 'Configured'}'
+                              : 'OAuth Credentials: Not configured',
+                        ),
                       ),
-                      label: Text(
-                        widget.controller.hasOAuthToken
-                            ? 'Signed in'
-                            : 'Not signed in',
+                      Chip(
+                        avatar: Icon(
+                          widget.controller.hasOAuthToken
+                              ? Icons.check_circle_outline
+                              : Icons.account_circle_outlined,
+                          size: 16,
+                        ),
+                        label: Text(
+                          widget.controller.hasOAuthToken
+                              ? 'Signed in'
+                              : 'Not signed in',
+                        ),
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    OutlinedButton.icon(
-                      onPressed: _configureCredentials,
-                      icon: const Icon(Icons.key_outlined, size: 18),
-                      label: Text(
-                        widget.controller.hasOAuthCredentials
-                            ? 'Update OAuth Secrets'
-                            : 'Enter OAuth Secrets',
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: isBusy ? null : _configureCredentials,
+                        icon: const Icon(Icons.key_outlined, size: 18),
+                        label: Text(
+                          widget.controller.hasOAuthCredentials
+                              ? 'Update OAuth Secrets'
+                              : 'Enter OAuth Secrets',
+                        ),
                       ),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _signInWithGoogle,
-                      icon: const Icon(Icons.login, size: 18),
-                      label: const Text('Sign In with Google'),
-                    ),
-                    if (widget.controller.hasOAuthToken)
-                      TextButton.icon(
-                        onPressed: widget.controller.signOutGoogleCalendar,
-                        icon: const Icon(Icons.logout, size: 18),
-                        label: const Text('Sign Out'),
+                      OutlinedButton.icon(
+                        onPressed: isBusy ? null : _signInWithGoogle,
+                        icon: const Icon(Icons.login, size: 18),
+                        label: const Text('Sign In with Google'),
                       ),
-                    FilledButton.tonalIcon(
-                      onPressed: widget.controller.syncGoogleCalendar,
-                      icon: const Icon(Icons.sync, size: 18),
-                      label: const Text('Sync Now'),
-                    ),
-                  ],
-                ),
+                      if (widget.controller.hasOAuthToken)
+                        TextButton.icon(
+                          onPressed: isBusy ? null : _signOut,
+                          icon: const Icon(Icons.logout, size: 18),
+                          label: const Text('Sign Out'),
+                        ),
+                      FilledButton.tonalIcon(
+                        onPressed: isBusy
+                            ? null
+                            : widget.controller.syncGoogleCalendar,
+                        icon: const Icon(Icons.sync, size: 18),
+                        label: const Text('Sync Now'),
+                      ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),
@@ -355,15 +447,18 @@ class _SettingsViewState extends State<SettingsView> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Text(
                       'Recurring Time Slots (${_draft.timeSlots.length})',
                       style: Theme.of(context).textTheme.titleMedium,
                     ),
                     FilledButton.tonalIcon(
-                      onPressed: _addSlot,
+                      onPressed: isBusy ? null : _addSlot,
                       icon: const Icon(Icons.add, size: 18),
                       label: const Text('Add Slot'),
                     ),
@@ -392,7 +487,9 @@ class _SettingsViewState extends State<SettingsView> {
                           IconButton(
                             tooltip: 'Edit slot',
                             icon: const Icon(Icons.edit_outlined),
-                            onPressed: () => _editSlot(i, _draft.timeSlots[i]),
+                            onPressed: isBusy
+                                ? null
+                                : () => _editSlot(i, _draft.timeSlots[i]),
                           ),
                           IconButton(
                             tooltip: 'Delete slot',
@@ -400,12 +497,16 @@ class _SettingsViewState extends State<SettingsView> {
                               Icons.delete_outline,
                               color: Theme.of(context).colorScheme.error,
                             ),
-                            onPressed: () {
-                              final updated =
-                                  List<TimeSlotConfig>.from(_draft.timeSlots)
-                                    ..removeAt(i);
-                              _updateDraft(_draft.copyWith(timeSlots: updated));
-                            },
+                            onPressed: isBusy
+                                ? null
+                                : () {
+                                    final updated = List<TimeSlotConfig>.from(
+                                      _draft.timeSlots,
+                                    )..removeAt(i);
+                                    _updateDraft(
+                                      _draft.copyWith(timeSlots: updated),
+                                    );
+                                  },
                           ),
                         ],
                       ),
@@ -424,14 +525,18 @@ class _StepperRow extends StatelessWidget {
   final String label;
   final int value;
   final int min;
+  final int max;
   final int step;
+  final bool enabled;
   final ValueChanged<int> onChanged;
 
   const _StepperRow({
     required this.label,
     required this.value,
     required this.min,
+    required this.max,
     required this.step,
+    this.enabled = true,
     required this.onChanged,
   });
 
@@ -441,7 +546,9 @@ class _StepperRow extends StatelessWidget {
       children: [
         Expanded(child: Text(label)),
         IconButton(
-          onPressed: value - step >= min ? () => onChanged(value - step) : null,
+          onPressed: (enabled && value - step >= min)
+              ? () => onChanged(value - step)
+              : null,
           icon: const Icon(Icons.remove_circle_outline),
         ),
         SizedBox(
@@ -453,8 +560,9 @@ class _StepperRow extends StatelessWidget {
           ),
         ),
         IconButton(
-          onPressed:
-              value + step <= 24 * 60 ? () => onChanged(value + step) : null,
+          onPressed: (enabled && value + step <= max)
+              ? () => onChanged(value + step)
+              : null,
           icon: const Icon(Icons.add_circle_outline),
         ),
       ],
@@ -511,12 +619,18 @@ class _SlotEditorDialogState extends State<_SlotEditorDialog> {
       start: _startController.text.trim(),
       end: _endController.text.trim(),
       slotType: _slotType,
-      contextFilter: ctx.isEmpty ? null : ctx,
+      contextFilter:
+          _slotType == SlotType.context && ctx.isNotEmpty ? ctx : null,
       strictness: _strictness,
     );
     try {
       if (candidate.name.isEmpty) {
         throw const ConfigValidationException('Slot name cannot be empty');
+      }
+      if (_slotType == SlotType.context && candidate.contextFilter == null) {
+        throw const ConfigValidationException(
+          'Context slots require a context filter (e.g. work)',
+        );
       }
       candidate.timeBounds();
       candidate.activeWeekdays();
@@ -617,14 +731,16 @@ class _SlotEditorDialogState extends State<_SlotEditorDialog> {
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _contextController,
-                decoration: const InputDecoration(
-                  labelText: 'Context Filter (optional, e.g. work)',
-                  border: OutlineInputBorder(),
+              if (_slotType == SlotType.context) ...[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _contextController,
+                  decoration: const InputDecoration(
+                    labelText: 'Context Filter (e.g. work)',
+                    border: OutlineInputBorder(),
+                  ),
                 ),
-              ),
+              ],
               if (_error != null) ...[
                 const SizedBox(height: 10),
                 Text(

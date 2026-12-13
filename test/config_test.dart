@@ -3,10 +3,11 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:sequencer/models/config.dart';
-import 'package:sequencer/services/config_service.dart';
+import 'package:sequencer/services/database_service.dart';
+import 'package:sequencer/services/file_utils_io.dart';
 
 void main() {
-  group('Config & ConfigService', () {
+  group('AppConfig & SQLite settings persistence', () {
     test('rejects invalid time slot bounds and weekdays', () {
       final cfg = AppConfig.defaults();
       final badTime = AppConfig(
@@ -42,26 +43,62 @@ void main() {
       expect(() => badDay.validate(), throwsA(isA<ConfigValidationException>()));
     });
 
-    test('loadOrCreate writes default config and reloads edits', () async {
-      final dir = await Directory.systemTemp.createTemp('seq_cfg_test_');
+    test('loads default settings and persists UTF-8 edits in SQLite', () async {
+      final db = await DatabaseService.connect(inMemory: true);
       try {
-        final cfgPath = p.join(dir.path, 'sequencer', 'config.toml');
-        const svc = ConfigService();
-
-        final cfg = await svc.loadOrCreate(cfgPath);
-        expect(await File(cfgPath).exists(), isTrue);
+        final cfg = await db.loadConfig();
         expect(cfg.timeSlots.length, 3);
 
         final updated = cfg.copyWith(
           general: cfg.general.copyWith(defaultBufferMinutes: 15),
+          timeSlots: const [
+            TimeSlotConfig(
+              name: 'Café & Focus — 日本語',
+              days: 'Mon-Fri',
+              start: '09:00',
+              end: '12:00',
+              slotType: SlotType.context,
+              contextFilter: 'focus',
+              strictness: Strictness.soft,
+            ),
+          ],
         );
-        await svc.save(cfgPath, updated);
+        await db.saveConfig(updated);
 
-        final reloaded = await svc.loadOrCreate(cfgPath);
+        final reloaded = await db.loadConfig();
         expect(reloaded.general.defaultBufferMinutes, 15);
+        expect(reloaded.timeSlots.single.name, 'Café & Focus — 日本語');
       } finally {
-        await dir.delete(recursive: true);
+        await db.close();
       }
+    });
+
+    test('rejects identical start/end bounds and normalizes empty context_filter', () {
+      final cfg = AppConfig.defaults();
+      final zeroLen = cfg.copyWith(
+        timeSlots: const [
+          TimeSlotConfig(
+            name: 'zero',
+            days: 'Mon-Fri',
+            start: '09:00',
+            end: '09:00',
+            slotType: SlotType.blocked,
+            strictness: Strictness.hard,
+          ),
+        ],
+      );
+      expect(() => zeroLen.validate(), throwsA(isA<ConfigValidationException>()));
+
+      final parsedSlot = TimeSlotConfig.fromJson({
+        'name': 'empty_ctx',
+        'days': 'Mon-Fri',
+        'start': '09:00',
+        'end': '12:00',
+        'slot_type': 'context',
+        'context_filter': '   ',
+        'strictness': 'soft',
+      });
+      expect(parsedSlot.contextFilter, isNull);
     });
 
     test('writeFileAtomic sets 0600 permissions on POSIX', () async {

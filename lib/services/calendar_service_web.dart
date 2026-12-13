@@ -49,6 +49,7 @@ class GoogleCalendarService {
     http.Client? httpClient,
     String apiBase = '',
     String tokenUrl = '',
+    String? storageDirOverride,
   });
 
   void dispose() {}
@@ -102,9 +103,12 @@ class GoogleCalendarService {
     );
   }
 
+  Future<void> deleteEvents(List<String> eventIds) async {}
+
   static void classifyEvent({
     required GoogleCalendarConfig config,
     required bool isTargetCalendar,
+    bool includeNonOwned = true,
     required Map<String, dynamic> eventJson,
     required List<ProtectedBlock> protectedBlocks,
     required List<Task> importedTasks,

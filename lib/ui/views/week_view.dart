@@ -34,11 +34,13 @@ class WeekView extends StatelessWidget {
         _WeekHeader(
           startDate: start,
           endDate: days.last,
+          isBusy: controller.isBusy,
           onPrevWeek: () => controller.shiftWeekDays(-7),
           onPrevDay: () => controller.shiftWeekDays(-1),
           onToday: controller.jumpToToday,
           onNextDay: () => controller.shiftWeekDays(1),
           onNextWeek: () => controller.shiftWeekDays(7),
+          onAddTask: onAddTask,
           onSchedule: controller.generateProposal,
         ),
         const Divider(height: 1),
@@ -68,21 +70,25 @@ class WeekView extends StatelessWidget {
 class _WeekHeader extends StatelessWidget {
   final CivilDate startDate;
   final CivilDate endDate;
+  final bool isBusy;
   final VoidCallback onPrevWeek;
   final VoidCallback onPrevDay;
   final VoidCallback onToday;
   final VoidCallback onNextDay;
   final VoidCallback onNextWeek;
+  final VoidCallback onAddTask;
   final VoidCallback onSchedule;
 
   const _WeekHeader({
     required this.startDate,
     required this.endDate,
+    required this.isBusy,
     required this.onPrevWeek,
     required this.onPrevDay,
     required this.onToday,
     required this.onNextDay,
     required this.onNextWeek,
+    required this.onAddTask,
     required this.onSchedule,
   });
 
@@ -131,10 +137,21 @@ class _WeekHeader extends StatelessWidget {
               ),
             ],
           ),
-          FilledButton.tonalIcon(
-            onPressed: onSchedule,
-            icon: const Icon(Icons.auto_fix_high, size: 18),
-            label: const Text('Propose Schedule'),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              OutlinedButton.icon(
+                onPressed: isBusy ? null : onAddTask,
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text('Add Task'),
+              ),
+              FilledButton.tonalIcon(
+                onPressed: isBusy ? null : onSchedule,
+                icon: const Icon(Icons.auto_fix_high, size: 18),
+                label: const Text('Propose Schedule'),
+              ),
+            ],
           ),
         ],
       ),
@@ -143,6 +160,7 @@ class _WeekHeader extends StatelessWidget {
 }
 
 class _DayEntry implements Comparable<_DayEntry> {
+  final CivilDate day;
   final CivilDateTime start;
   final CivilDateTime end;
   final String title;
@@ -153,6 +171,7 @@ class _DayEntry implements Comparable<_DayEntry> {
   final int? chunkIndex;
 
   const _DayEntry({
+    required this.day,
     required this.start,
     required this.end,
     required this.title,
@@ -162,6 +181,13 @@ class _DayEntry implements Comparable<_DayEntry> {
     this.warningReason,
     this.chunkIndex,
   });
+
+  String get formattedTimeRange {
+    final startStr = start.time.formatHhMm();
+    final endStr =
+        end.date.compareTo(day) > 0 ? '24:00' : end.time.formatHhMm();
+    return '$startStr–$endStr';
+  }
 
   @override
   int compareTo(_DayEntry other) => start.compareTo(other.start);
@@ -177,33 +203,60 @@ Map<CivilDate, List<_DayEntry>> _groupEntriesByDay({
     for (final d in days) d: <_DayEntry>[],
   };
 
-  for (final slot in slots) {
-    final bucket = map[slot.startTime.date];
-    if (bucket != null) {
-      final task = taskById[slot.taskId];
-      bucket.add(_DayEntry(
-        start: slot.startTime,
-        end: slot.endTime,
-        title: task?.description ?? '(Scheduled task)',
-        priority: task?.priority,
-        isProtected: false,
-        hasSoftWarning: slot.hasSoftWarning,
-        warningReason: slot.warningReason,
-        chunkIndex: slot.chunkIndex,
-      ));
+  void addSpanning({
+    required CivilDateTime rawStart,
+    required CivilDateTime rawEnd,
+    required String title,
+    String? priority,
+    required bool isProtected,
+    bool hasSoftWarning = false,
+    String? warningReason,
+    int? chunkIndex,
+  }) {
+    if (rawEnd <= rawStart) return;
+    for (final d in days) {
+      final dayStart = CivilDateTime(d.year, d.month, d.day);
+      final nextDay = d.addDays(1);
+      final nextDayStart = CivilDateTime(nextDay.year, nextDay.month, nextDay.day);
+      if (rawStart < nextDayStart && rawEnd > dayStart) {
+        final clippedStart = rawStart > dayStart ? rawStart : dayStart;
+        final clippedEnd = rawEnd < nextDayStart ? rawEnd : nextDayStart;
+        map[d]!.add(_DayEntry(
+          day: d,
+          start: clippedStart,
+          end: clippedEnd,
+          title: title,
+          priority: priority,
+          isProtected: isProtected,
+          hasSoftWarning: hasSoftWarning,
+          warningReason: warningReason,
+          chunkIndex: chunkIndex,
+        ));
+      }
     }
   }
 
+  for (final slot in slots) {
+    final task = taskById[slot.taskId];
+    addSpanning(
+      rawStart: slot.startTime,
+      rawEnd: slot.endTime,
+      title: task?.description ?? '(Scheduled task)',
+      priority: task?.priority,
+      isProtected: false,
+      hasSoftWarning: slot.hasSoftWarning,
+      warningReason: slot.warningReason,
+      chunkIndex: slot.chunkIndex,
+    );
+  }
+
   for (final block in protectedBlocks) {
-    final bucket = map[block.startTime.date];
-    if (bucket != null) {
-      bucket.add(_DayEntry(
-        start: block.startTime,
-        end: block.endTime,
-        title: block.title,
-        isProtected: true,
-      ));
-    }
+    addSpanning(
+      rawStart: block.startTime,
+      rawEnd: block.endTime,
+      title: block.title,
+      isProtected: true,
+    );
   }
 
   for (final list in map.values) {
@@ -397,8 +450,9 @@ class _ScheduleBlockCard extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final ext = Theme.of(context).extension<SequencerColors>()!;
     final (bg, fg, border) = _colors(cs, ext);
-    final timeRange =
-        '${entry.start.time.formatHhMm()}–${entry.end.time.formatHhMm()}';
+    final timeRange = entry.formattedTimeRange;
+    final fullLabel =
+        '${entry.priority != null ? "(${entry.priority}) " : ""}${entry.title}';
 
     final card = Container(
       padding: const EdgeInsets.all(10),
@@ -434,7 +488,7 @@ class _ScheduleBlockCard extends StatelessWidget {
           ),
           const SizedBox(height: 4),
           Text(
-            '${entry.priority != null ? "(${entry.priority}) " : ""}${entry.title}',
+            fullLabel,
             maxLines: 3,
             overflow: TextOverflow.ellipsis,
             style: Theme.of(context).textTheme.bodySmall?.copyWith(
@@ -446,12 +500,12 @@ class _ScheduleBlockCard extends StatelessWidget {
       ),
     );
 
-    if (entry.warningReason != null) {
-      return Tooltip(
-        message: 'Soft constraint: ${entry.warningReason}',
-        child: card,
-      );
-    }
-    return card;
+    final tooltipMsg = entry.warningReason != null
+        ? '$timeRange • $fullLabel\nSoft constraint: ${entry.warningReason}'
+        : '$timeRange • $fullLabel';
+    return Tooltip(
+      message: tooltipMsg,
+      child: card,
+    );
   }
 }

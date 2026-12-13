@@ -1,11 +1,16 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import '../models/config.dart';
 import '../models/schedule.dart';
 import '../models/task.dart';
 import 'task_store.dart';
+
+const String _appConfigKey = 'app_config';
 
 class DatabaseService implements TaskStore {
   final Database _db;
@@ -23,25 +28,30 @@ class DatabaseService implements TaskStore {
     }
   }
 
-  /// Opens or creates the SQLite database at [dbPath] and runs versioned migrations.
-  static Future<TaskStore> connect(String dbPath) async {
+  /// Opens or creates the platform-default SQLite database (or an in-memory DB for tests)
+  /// and runs versioned migrations.
+  static Future<TaskStore> connect({bool inMemory = false}) async {
     ensureFfiInitialized();
 
-    final resolvedPath = dbPath == ':memory:' ? inMemoryDatabasePath : dbPath;
-    if (resolvedPath != inMemoryDatabasePath) {
-      final parent = Directory(p.dirname(resolvedPath));
-      if (!await parent.exists()) {
-        await parent.create(recursive: true);
+    final String resolvedPath;
+    if (inMemory) {
+      resolvedPath = inMemoryDatabasePath;
+    } else {
+      final supportDir = await getApplicationSupportDirectory();
+      if (!await supportDir.exists()) {
+        await supportDir.create(recursive: true);
       }
+      resolvedPath = p.join(supportDir.path, 'sequencer.db');
     }
 
     final db = await openDatabase(
       resolvedPath,
-      version: 2,
+      version: 3,
+      singleInstance: !inMemory,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
         await db.execute('PRAGMA busy_timeout = 5000');
-        if (resolvedPath != inMemoryDatabasePath &&
+        if (!inMemory &&
             (Platform.isLinux || Platform.isWindows || Platform.isMacOS)) {
           await db.rawQuery('PRAGMA journal_mode = WAL');
         }
@@ -51,10 +61,16 @@ class DatabaseService implements TaskStore {
         if (version >= 2) {
           await _applyV2(db);
         }
+        if (version >= 3) {
+          await _applyV3(db);
+        }
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2 && newVersion >= 2) {
           await _applyV2(db);
+        }
+        if (oldVersion < 3 && newVersion >= 3) {
+          await _applyV3(db);
         }
       },
     );
@@ -79,7 +95,7 @@ class DatabaseService implements TaskStore {
         preferred_window_end TEXT,
         projects TEXT NOT NULL DEFAULT '',
         contexts TEXT NOT NULL DEFAULT '',
-        source TEXT NOT NULL DEFAULT 'cli',
+        source TEXT NOT NULL DEFAULT 'gui',
         raw_todo_line TEXT NOT NULL
       )
     ''');
@@ -112,6 +128,48 @@ class DatabaseService implements TaskStore {
       ON tasks(raw_todo_line)
       WHERE completed = 0
     ''');
+  }
+
+  static Future<void> _applyV3(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL
+      )
+    ''');
+  }
+
+  @override
+  Future<AppConfig> loadConfig() async {
+    final rows = await _db.query(
+      'app_settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [_appConfigKey],
+      limit: 1,
+    );
+    if (rows.isEmpty) {
+      final defaults = AppConfig.defaults();
+      defaults.validate();
+      return defaults;
+    }
+    final raw = rows.first['value'] as String;
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) {
+      throw const ConfigValidationException('Stored settings are invalid');
+    }
+    return AppConfig.fromJson(decoded);
+  }
+
+  @override
+  Future<void> saveConfig(AppConfig config) async {
+    config.validate();
+    final encoded = jsonEncode(config.toJson());
+    await _db.insert(
+      'app_settings',
+      {'key': _appConfigKey, 'value': encoded},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
   @override
@@ -231,6 +289,8 @@ class DatabaseService implements TaskStore {
           {
             'start_time': start.formatIso(),
             'end_time': end.formatIso(),
+            'has_soft_warning': 0,
+            'warning_reason': null,
           },
           where: 'id = ?',
           whereArgs: [slotId],
@@ -294,7 +354,7 @@ class DatabaseService implements TaskStore {
       contexts: contextsRaw.isEmpty
           ? const []
           : List.unmodifiable(contextsRaw.split(',')),
-      source: TaskSource.fromWire((row['source'] as String?) ?? 'cli'),
+      source: TaskSource.fromWire((row['source'] as String?) ?? 'gui'),
       rawTodoLine: row['raw_todo_line'] as String,
     );
   }

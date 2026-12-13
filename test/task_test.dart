@@ -68,6 +68,24 @@ void main() {
       expect(reparsed.minChunkMinutes, 15);
       expect(reparsed.dueDate, const CivilDate(2026, 12, 20));
     });
+
+    test('rejects completed marker when allowCompleted is false and equal window bounds', () {
+      expect(
+        () => Task.parseTodoLine(
+          'x 2026-12-01 Finished work',
+          TaskSource.gui,
+          allowCompleted: false,
+        ),
+        throwsA(isA<TaskParseException>()),
+      );
+      expect(
+        () => Task.parseTodoLine(
+          'Task window:09:00-09:00',
+          TaskSource.gui,
+        ),
+        throwsA(isA<TaskParseException>()),
+      );
+    });
   });
 }
 

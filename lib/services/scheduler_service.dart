@@ -301,8 +301,9 @@ class SchedulerService {
       void fillScratchWithChunks() {
         scratchOccupied.setAll(0, occupied);
         for (final c in taskChunks) {
+          final start = math.max(c.startIdx - bufSteps, 0);
           final end = math.min(c.startIdx + c.length + bufSteps, _totalSteps);
-          scratchOccupied.fillRange(c.startIdx, end, 1);
+          scratchOccupied.fillRange(start, end, 1);
         }
       }
 
@@ -436,7 +437,12 @@ class SchedulerService {
               'Could not fit ${remaining * _stepMinutes}m within the $_horizonDays-day horizon',
         ));
         if (task.dueDate != null) {
-          missedDeadlineIds.add(task.id);
+          final due = task.dueDate!;
+          final deadlineDt =
+              CivilDateTime(due.year, due.month, due.day, 23, 59, 59);
+          if (deadlineDt >= gridStart) {
+            missedDeadlineIds.add(task.id);
+          }
         }
       } else if (task.dueDate != null && taskChunks.isNotEmpty) {
         final due = task.dueDate!;
@@ -445,7 +451,9 @@ class SchedulerService {
         final lastEnd =
             gridStart.addMinutes((last.startIdx + last.length) * _stepMinutes);
         if (lastEnd > deadlineDt) {
-          missedDeadlineIds.add(task.id);
+          if (deadlineDt >= gridStart) {
+            missedDeadlineIds.add(task.id);
+          }
           warnings.add(ScheduleWarning(
             taskId: task.id,
             taskDescription: task.description,
@@ -510,12 +518,13 @@ class SchedulerService {
         remaining -= take;
 
         if (onePerDay && remaining > 0) {
-          final minsIntoDay = gridMeta.minsOfDay[runStart];
+          final lastTakenIdx = runStart + take - 1;
+          final minsIntoDay = gridMeta.minsOfDay[lastTakenIdx];
           final stepsToNextDay = math.max(
             ((24 * 60 - minsIntoDay) + _stepMinutes - 1) ~/ _stepMinutes,
             1,
           );
-          i = math.max(i, runStart + stepsToNextDay);
+          i = math.max(i, lastTakenIdx + stepsToNextDay);
         }
       }
     }
@@ -659,10 +668,16 @@ class SchedulerService {
     for (final s in oldSlots) {
       (oldByTask[s.taskId] ??= []).add(s);
     }
+    for (final list in oldByTask.values) {
+      list.sort((a, b) => a.startTime.compareTo(b.startTime));
+    }
 
     final newByTask = <String, List<ScheduledSlot>>{};
     for (final s in newSlots) {
       (newByTask[s.taskId] ??= []).add(s);
+    }
+    for (final list in newByTask.values) {
+      list.sort((a, b) => a.startTime.compareTo(b.startTime));
     }
 
     final diffs = <ScheduleDiff>[];

@@ -23,11 +23,23 @@ class AppShell extends StatefulWidget {
 class _AppShellState extends State<AppShell> {
   final _quickAddController = TextEditingController();
   bool _showingConflictDialog = false;
+  bool _showingAddTaskDialog = false;
 
   @override
   void initState() {
     super.initState();
     widget.controller.addListener(_onControllerChanged);
+    _scheduleConflictDialogIfNeeded();
+  }
+
+  @override
+  void didUpdateWidget(covariant AppShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+      _scheduleConflictDialogIfNeeded();
+    }
   }
 
   @override
@@ -39,29 +51,46 @@ class _AppShellState extends State<AppShell> {
 
   void _onControllerChanged() {
     if (!mounted) return;
+    _scheduleConflictDialogIfNeeded();
+  }
+
+  void _scheduleConflictDialogIfNeeded() {
     if (widget.controller.pendingConflicts.isNotEmpty &&
         !_showingConflictDialog) {
       _showingConflictDialog = true;
       WidgetsBinding.instance.addPostFrameCallback((_) async {
-        if (!mounted) return;
-        final choice = await showDialog<ConflictResolutionChoice>(
-          context: context,
-          barrierDismissible: false,
-          builder: (_) => GcalConflictDialog(
-            conflicts: widget.controller.pendingConflicts,
-          ),
-        );
-        _showingConflictDialog = false;
-        if (choice == ConflictResolutionChoice.acceptGcal) {
-          await widget.controller.resolveConflictsAcceptGcal();
-        } else {
-          widget.controller.resolveConflictsKeepLocal();
+        try {
+          if (!mounted || widget.controller.pendingConflicts.isEmpty) return;
+          final choice = await showDialog<ConflictResolutionChoice>(
+            context: context,
+            barrierDismissible: false,
+            builder: (_) => GcalConflictDialog(
+              conflicts: widget.controller.pendingConflicts,
+            ),
+          );
+          if (!mounted) return;
+          if (choice == ConflictResolutionChoice.acceptGcal) {
+            try {
+              await widget.controller.resolveConflictsAcceptGcal();
+            } catch (e) {
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Failed to accept GCal moves: $e')),
+                );
+              }
+            }
+          } else {
+            widget.controller.resolveConflictsKeepLocal();
+          }
+        } finally {
+          _showingConflictDialog = false;
         }
       });
     }
   }
 
   Future<void> _submitQuickAdd() async {
+    if (widget.controller.isBusy) return;
     final line = _quickAddController.text.trim();
     if (line.isEmpty) {
       await _openAddTaskDialog();
@@ -76,24 +105,42 @@ class _AppShellState extends State<AppShell> {
           SnackBar(content: Text('Parse error: ${e.message}')),
         );
       }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to add task: $e')),
+        );
+      }
     }
   }
 
   Future<void> _openAddTaskDialog() async {
-    final line = await showDialog<String>(
-      context: context,
-      builder: (_) => const AddTaskDialog(),
-    );
-    if (line != null && line.trim().isNotEmpty) {
-      try {
-        await widget.controller.addTaskFromLine(line);
-      } on TaskParseException catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Parse error: ${e.message}')),
-          );
+    if (_showingAddTaskDialog || widget.controller.isBusy) return;
+    _showingAddTaskDialog = true;
+    try {
+      final line = await showDialog<String>(
+        context: context,
+        builder: (_) => const AddTaskDialog(),
+      );
+      if (line != null && line.trim().isNotEmpty) {
+        try {
+          await widget.controller.addTaskFromLine(line);
+        } on TaskParseException catch (e) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('Parse error: ${e.message}')),
+            );
+          }
+        } catch (e) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('Failed to add task: $e')),
+            );
+          }
         }
       }
+    } finally {
+      _showingAddTaskDialog = false;
     }
   }
 
@@ -115,12 +162,23 @@ class _AppShellState extends State<AppShell> {
                 () => ctrl.setActiveTab(AppTab.settings),
             const SingleActivator(LogicalKeyboardKey.digit4, control: true):
                 () => ctrl.setActiveTab(AppTab.preview),
-            const SingleActivator(LogicalKeyboardKey.keyN, control: true):
-                _openAddTaskDialog,
-            const SingleActivator(LogicalKeyboardKey.keyR, control: true):
-                ctrl.refreshData,
-            const SingleActivator(LogicalKeyboardKey.keyG, control: true):
-                ctrl.syncGoogleCalendar,
+            const SingleActivator(LogicalKeyboardKey.keyN, control: true): () {
+              if (ctrl.initialized && !ctrl.isBusy) {
+                _openAddTaskDialog();
+              }
+            },
+            const SingleActivator(LogicalKeyboardKey.keyR, control: true): () {
+              if (ctrl.initialized && !ctrl.isBusy) {
+                ctrl.refreshData();
+              }
+            },
+            const SingleActivator(LogicalKeyboardKey.keyG, control: true): () {
+              if (ctrl.initialized &&
+                  !ctrl.isBusy &&
+                  ctrl.supportsGoogleCalendar) {
+                ctrl.syncGoogleCalendar();
+              }
+            },
           },
           child: Focus(
             autofocus: true,
@@ -129,7 +187,7 @@ class _AppShellState extends State<AppShell> {
                 final isDesktop = constraints.maxWidth >= 1024;
                 return Scaffold(
                   body: !ctrl.initialized
-                      ? const Center(child: CircularProgressIndicator())
+                      ? _StartupStateView(controller: ctrl)
                       : SafeArea(
                           child: Row(
                             children: [
@@ -145,26 +203,26 @@ class _AppShellState extends State<AppShell> {
                                       controller: ctrl,
                                       quickAddController: _quickAddController,
                                       onQuickAdd: _submitQuickAdd,
-                                      onOpenDialog: _openAddTaskDialog,
                                       isCompact: !isDesktop,
                                     ),
                                     if (ctrl.isBusy)
                                       const LinearProgressIndicator(minHeight: 2),
                                     Expanded(
-                                      child: switch (ctrl.activeTab) {
-                                        AppTab.week => WeekView(
+                                      child: IndexedStack(
+                                        index: ctrl.activeTab.index,
+                                        children: [
+                                          WeekView(
                                             controller: ctrl,
                                             onAddTask: _openAddTaskDialog,
                                           ),
-                                        AppTab.tasks => TasksView(
+                                          TasksView(
                                             controller: ctrl,
                                             onAddTask: _openAddTaskDialog,
                                           ),
-                                        AppTab.settings =>
                                           SettingsView(controller: ctrl),
-                                        AppTab.preview =>
                                           PreviewView(controller: ctrl),
-                                      },
+                                        ],
+                                      ),
                                     ),
                                     _StatusBar(
                                       message: ctrl.statusMessage,
@@ -177,16 +235,17 @@ class _AppShellState extends State<AppShell> {
                             ],
                           ),
                         ),
-                  floatingActionButton: (!isDesktop &&
+                  floatingActionButton: (ctrl.initialized &&
+                          !isDesktop &&
                           (ctrl.activeTab == AppTab.week ||
                               ctrl.activeTab == AppTab.tasks))
                       ? FloatingActionButton.extended(
-                          onPressed: _openAddTaskDialog,
+                          onPressed: ctrl.isBusy ? null : _openAddTaskDialog,
                           icon: const Icon(Icons.add),
                           label: const Text('Add Task'),
                         )
                       : null,
-                  bottomNavigationBar: isDesktop
+                  bottomNavigationBar: (!ctrl.initialized || isDesktop)
                       ? null
                       : NavigationBar(
                           selectedIndex: _navIndexForTab(ctrl.activeTab),
@@ -247,6 +306,66 @@ class _AppShellState extends State<AppShell> {
       };
 }
 
+class _StartupStateView extends StatelessWidget {
+  final AppController controller;
+  const _StartupStateView({required this.controller});
+
+  @override
+  Widget build(BuildContext context) {
+    final err = controller.initError;
+    if (err == null || controller.isBusy) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    final cs = Theme.of(context).colorScheme;
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 520),
+        child: Card(
+          margin: const EdgeInsets.all(24),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.error_outline, color: cs.error, size: 28),
+                    const SizedBox(width: 12),
+                    Text(
+                      'Failed to Initialize Sequencer',
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  err,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: cs.error,
+                      ),
+                ),
+                const SizedBox(height: 16),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: FilledButton.icon(
+                    onPressed: () => controller.initialize(),
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Retry'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _DesktopSidebar extends StatelessWidget {
   final AppController controller;
   final int proposalCount;
@@ -260,6 +379,7 @@ class _DesktopSidebar extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ext = Theme.of(context).extension<SequencerColors>()!;
+    final gcalSupported = controller.supportsGoogleCalendar;
 
     return Container(
       width: 228,
@@ -359,17 +479,23 @@ class _DesktopSidebar extends StatelessWidget {
                         vertical: 2,
                       ),
                       decoration: BoxDecoration(
-                        color: controller.config.googleCalendar.enabled
+                        color: (gcalSupported &&
+                                controller.config.googleCalendar.enabled)
                             ? ext.successContainer
                             : cs.surfaceContainerHigh,
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: Text(
-                        controller.config.googleCalendar.enabled
-                            ? (controller.hasOAuthToken ? 'Synced' : 'Enabled')
-                            : 'Off',
+                        !gcalSupported
+                            ? 'Native Only'
+                            : controller.config.googleCalendar.enabled
+                                ? (controller.hasOAuthToken
+                                    ? 'Synced'
+                                    : 'Enabled')
+                                : 'Off',
                         style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                              color: controller.config.googleCalendar.enabled
+                              color: (gcalSupported &&
+                                      controller.config.googleCalendar.enabled)
                                   ? ext.onSuccessContainer
                                   : cs.onSurfaceVariant,
                               fontWeight: FontWeight.w700,
@@ -380,7 +506,9 @@ class _DesktopSidebar extends StatelessWidget {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  '${controller.gcalState.protectedBlocks.length} protected events',
+                  gcalSupported
+                      ? '${controller.gcalState.protectedBlocks.length} protected events'
+                      : 'Unavailable on web',
                   style: SequencerTheme.monoStyle.copyWith(
                     fontSize: 11,
                     color: cs.onSurfaceVariant,
@@ -391,8 +519,9 @@ class _DesktopSidebar extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           OutlinedButton.icon(
-            onPressed:
-                controller.isBusy ? null : controller.syncGoogleCalendar,
+            onPressed: (!gcalSupported || controller.isBusy)
+                ? null
+                : controller.syncGoogleCalendar,
             icon: const Icon(Icons.sync, size: 16),
             label: const Text('Sync Calendar'),
           ),
@@ -481,14 +610,12 @@ class _TopCommandHeader extends StatelessWidget {
   final AppController controller;
   final TextEditingController quickAddController;
   final VoidCallback onQuickAdd;
-  final VoidCallback onOpenDialog;
   final bool isCompact;
 
   const _TopCommandHeader({
     required this.controller,
     required this.quickAddController,
     required this.onQuickAdd,
-    required this.onOpenDialog,
     required this.isCompact,
   });
 
@@ -504,16 +631,12 @@ class _TopCommandHeader extends StatelessWidget {
         color: cs.surfaceContainerLowest,
         border: Border(bottom: BorderSide(color: cs.outlineVariant)),
       ),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        crossAxisAlignment: WrapCrossAlignment.center,
+      child: Row(
         children: [
-          if (!isCompact)
-            ConstrainedBox(
-              constraints: const BoxConstraints(minWidth: 260, maxWidth: 680),
-              child: SizedBox(
-                width: 480,
+          if (!isCompact) ...[
+            Expanded(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 640),
                 child: TextField(
                   controller: quickAddController,
                   style: SequencerTheme.monoStyle.copyWith(fontSize: 13),
@@ -534,32 +657,37 @@ class _TopCommandHeader extends StatelessWidget {
                   onSubmitted: (_) => onQuickAdd(),
                 ),
               ),
-            )
-          else
-            Text(
-              'Sequencer',
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
             ),
-          if (!isCompact)
+            const SizedBox(width: 8),
             OutlinedButton.icon(
-              onPressed: onQuickAdd,
+              onPressed: controller.isBusy ? null : onQuickAdd,
               icon: const Icon(Icons.add, size: 16),
               label: const Text('Queue Task'),
             ),
+          ] else ...[
+            Expanded(
+              child: Text(
+                'Sequencer',
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+            ),
+          ],
+          const SizedBox(width: 8),
           IconButton(
-            tooltip: 'Reload SQLite (Ctrl+R)',
+            tooltip: 'Reload (Ctrl+R)',
             onPressed: controller.isBusy ? null : controller.refreshData,
             icon: const Icon(Icons.refresh, size: 20),
           ),
-          if (isCompact)
+          if (isCompact && controller.supportsGoogleCalendar)
             IconButton(
               tooltip: 'Sync Google Calendar',
               onPressed:
                   controller.isBusy ? null : controller.syncGoogleCalendar,
               icon: const Icon(Icons.sync, size: 20),
             ),
+          const SizedBox(width: 4),
           FilledButton.icon(
             onPressed: controller.isBusy ? null : controller.generateProposal,
             icon: const Icon(Icons.auto_awesome, size: 18),

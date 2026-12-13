@@ -1,3 +1,4 @@
+import '../models/config.dart';
 import '../models/schedule.dart';
 import '../models/task.dart';
 
@@ -12,12 +13,15 @@ abstract interface class TaskStore {
   Future<void> applyGcalSlotUpdates(
     List<(String slotId, CivilDateTime start, CivilDateTime end)> updates,
   );
+  Future<AppConfig> loadConfig();
+  Future<void> saveConfig(AppConfig config);
   Future<void> close();
 }
 
 class InMemoryTaskStore implements TaskStore {
   final List<Task> _tasks = [];
   List<ScheduledSlot> _slots = [];
+  AppConfig _config = AppConfig.defaults();
 
   @override
   Future<void> insertTask(Task task) async {
@@ -69,9 +73,35 @@ class InMemoryTaskStore implements TaskStore {
   @override
   Future<void> applyGcalSlotUpdates(
     List<(String, CivilDateTime, CivilDateTime)> updates,
-  ) async {}
+  ) async {
+    if (updates.isEmpty) return;
+    final byId = {for (final (id, start, end) in updates) id: (start, end)};
+    _slots = [
+      for (final slot in _slots)
+        if (byId[slot.id] case final updated?)
+          ScheduledSlot(
+            id: slot.id,
+            taskId: slot.taskId,
+            startTime: updated.$1,
+            endTime: updated.$2,
+            chunkIndex: slot.chunkIndex,
+            gcalEventId: slot.gcalEventId,
+            hasSoftWarning: false,
+          )
+        else
+          slot,
+    ];
+  }
+
+  @override
+  Future<AppConfig> loadConfig() async => _config;
+
+  @override
+  Future<void> saveConfig(AppConfig config) async {
+    config.validate();
+    _config = config;
+  }
 
   @override
   Future<void> close() async {}
 }
-
