@@ -8,7 +8,7 @@ import '../models/schedule.dart';
 import '../models/task.dart';
 
 const int _stepMinutes = 5;
-const int _horizonDays = 14;
+const int _horizonDays = defaultPlanningHorizonDays;
 const int _totalSteps = (_horizonDays * 24 * 60) ~/ _stepMinutes; // 4032
 
 const int _cellIdeal = 0;
@@ -138,7 +138,9 @@ class SchedulerService {
       gridMeta.dayBit[idx] = dBit;
       gridMeta.prevDayBit[idx] = pBit;
 
-      var blocked = protectedMask[idx] != 0 || dt.isLocalDstGap;
+      var blocked = protectedMask[idx] != 0 ||
+          dt.isLocalDstGap ||
+          dt.addMinutes(_stepMinutes).isLocalDstGap;
       if (!blocked) {
         for (final slot in compiledSlots) {
           if (slot.slotType == SlotType.blocked &&
@@ -298,9 +300,23 @@ class SchedulerService {
       final taskChunks = <_AllocatedChunk>[];
       final bufSteps = math.max(bufferSteps, 0);
 
-      void fillScratchWithChunks() {
+      void fillScratchWithChunks({bool blockUsedDays = false}) {
         scratchOccupied.setAll(0, occupied);
         for (final c in taskChunks) {
+          if (blockUsedDays) {
+            final startDayIdx = math.max(
+              c.startIdx - (gridMeta.minsOfDay[c.startIdx] ~/ _stepMinutes),
+              0,
+            );
+            final lastIdx = c.startIdx + c.length - 1;
+            final minsIntoDay = gridMeta.minsOfDay[lastIdx];
+            final stepsToNextDay = math.max(
+              ((24 * 60 - minsIntoDay) + _stepMinutes - 1) ~/ _stepMinutes,
+              1,
+            );
+            final endDayIdx = math.min(lastIdx + stepsToNextDay, _totalSteps);
+            scratchOccupied.fillRange(startDayIdx, endDayIdx, 1);
+          }
           final start = math.max(c.startIdx - bufSteps, 0);
           final end = math.min(c.startIdx + c.length + bufSteps, _totalSteps);
           scratchOccupied.fillRange(start, end, 1);
@@ -353,7 +369,7 @@ class SchedulerService {
       // Tier 1: Allow soft constraint violations if anything remains.
       if (remaining > 0) {
         if (pacedMaxSteps < totalNeededSteps) {
-          fillScratchWithChunks();
+          fillScratchWithChunks(blockUsedDays: true);
           remaining = _allocateRuns(
             availability: cellStates,
             occupied: scratchOccupied,
@@ -388,9 +404,10 @@ class SchedulerService {
 
       for (var chunkIdx = 0; chunkIdx < taskChunks.length; chunkIdx++) {
         final chunk = taskChunks[chunkIdx];
+        final startWithBuffer = math.max(chunk.startIdx - bufSteps, 0);
         final endWithBuffer =
             math.min(chunk.startIdx + chunk.length + bufSteps, _totalSteps);
-        occupied.fillRange(chunk.startIdx, endWithBuffer, 1);
+        occupied.fillRange(startWithBuffer, endWithBuffer, 1);
 
         final startTime = gridStart.addMinutes(chunk.startIdx * _stepMinutes);
         final endTime =
@@ -439,19 +456,20 @@ class SchedulerService {
         if (task.dueDate != null) {
           final due = task.dueDate!;
           final deadlineDt =
-              CivilDateTime(due.year, due.month, due.day, 23, 59, 59);
-          if (deadlineDt >= gridStart) {
+              CivilDateTime(due.year, due.month, due.day).addMinutes(24 * 60);
+          if (deadlineDt > gridStart) {
             missedDeadlineIds.add(task.id);
           }
         }
       } else if (task.dueDate != null && taskChunks.isNotEmpty) {
         final due = task.dueDate!;
-        final deadlineDt = CivilDateTime(due.year, due.month, due.day, 23, 59, 59);
+        final deadlineDt =
+            CivilDateTime(due.year, due.month, due.day).addMinutes(24 * 60);
         final last = taskChunks.last;
         final lastEnd =
             gridStart.addMinutes((last.startIdx + last.length) * _stepMinutes);
         if (lastEnd > deadlineDt) {
-          if (deadlineDt >= gridStart) {
+          if (deadlineDt > gridStart) {
             missedDeadlineIds.add(task.id);
           }
           warnings.add(ScheduleWarning(
@@ -495,10 +513,11 @@ class SchedulerService {
       }
 
       final runStart = i;
-      while (i < n && isUsable(i)) {
-        i++;
+      var runEnd = i;
+      while (runEnd < n && isUsable(runEnd)) {
+        runEnd++;
       }
-      final runLen = i - runStart;
+      final runLen = runEnd - runStart;
 
       final needed =
           isSplittable ? math.min(minChunkSteps, remaining) : remaining;
@@ -524,8 +543,12 @@ class SchedulerService {
             ((24 * 60 - minsIntoDay) + _stepMinutes - 1) ~/ _stepMinutes,
             1,
           );
-          i = math.max(i, lastTakenIdx + stepsToNextDay);
+          i = lastTakenIdx + stepsToNextDay;
+        } else {
+          i = runStart + take;
         }
+      } else {
+        i = runEnd;
       }
     }
 
@@ -748,9 +771,11 @@ class SchedulerService {
   }
 
   static String formatSlotsSummary(List<ScheduledSlot> slots) {
-    return slots
-        .map((s) =>
-            '${s.startTime.formatShortDayTime()}-${s.endTime.time.formatHhMm()}')
-        .join(', ');
+    return slots.map((s) {
+      final endStr = s.endTime.date != s.startTime.date
+          ? s.endTime.formatShortDayTime()
+          : s.endTime.time.formatHhMm();
+      return '${s.startTime.formatShortDayTime()}-$endStr';
+    }).join(', ');
   }
 }

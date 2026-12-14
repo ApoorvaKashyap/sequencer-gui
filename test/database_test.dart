@@ -32,6 +32,11 @@ void main() {
         await db.markTaskCompleted(t1.id);
         expect((await db.listOpenTasks()).length, 1);
         expect((await db.listScheduledSlots()), isEmpty);
+
+        // Completed GCal-imported task must not be re-imported on next sync.
+        await db.markTaskCompleted(t2.id);
+        final reimported = await db.insertNewImportedTasks([t2]);
+        expect(reimported, 0);
       } finally {
         await db.close();
       }

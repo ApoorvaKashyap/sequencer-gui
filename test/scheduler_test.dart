@@ -154,6 +154,121 @@ void main() {
         hasLength(1),
       );
     });
+
+    test('paces multi-day tasks even when usable run crosses midnight', () {
+      final defaults = AppConfig.defaults();
+      final cfg = AppConfig(
+        general: defaults.general.copyWith(
+          defaultBufferMinutes: 0,
+          defaultMinChunkMinutes: 15,
+        ),
+        googleCalendar: defaults.googleCalendar,
+        timeSlots: const [],
+      );
+      final scheduler = SchedulerService(cfg);
+      final task = Task.parseTodoLine(
+        '(A) Continuous horizon dur:4h split:yes due:2026-12-10',
+        TaskSource.cli,
+      );
+      final now = CivilDateTime(2026, 12, 7, 9, 0);
+
+      final proposal = scheduler.proposeSchedule(
+        tasks: [task],
+        existingSlots: const [],
+        protectedBlocks: const [],
+        now: now,
+      );
+
+      expect(proposal.slots.length, 4);
+      for (var i = 0; i < proposal.slots.length; i++) {
+        expect(proposal.slots[i].startTime.date, CivilDate(2026, 12, 7 + i));
+        expect(
+          proposal.slots[i].startTime.minutesUntil(proposal.slots[i].endTime),
+          60,
+        );
+      }
+    });
+
+    test('enforces buffer both before and after scheduled slots', () {
+      final defaults = AppConfig.defaults();
+      final cfg = AppConfig(
+        general: defaults.general.copyWith(
+          defaultBufferMinutes: 10,
+          defaultMinChunkMinutes: 15,
+        ),
+        googleCalendar: defaults.googleCalendar,
+        timeSlots: const [
+          TimeSlotConfig(
+            name: 'sleep',
+            days: 'Mon-Sun',
+            start: '23:00',
+            end: '07:00',
+            slotType: SlotType.blocked,
+            strictness: Strictness.hard,
+          ),
+        ],
+      );
+      final scheduler = SchedulerService(cfg);
+      final windowed = Task.parseTodoLine(
+        '(A) Windowed dur:30m window:10:00-12:00',
+        TaskSource.cli,
+      );
+      final earlier = Task.parseTodoLine(
+        '(B) Earlier dur:1h split:no',
+        TaskSource.cli,
+      );
+      final now = CivilDateTime(2026, 12, 7, 9, 0);
+
+      final proposal = scheduler.proposeSchedule(
+        tasks: [windowed, earlier],
+        existingSlots: const [],
+        protectedBlocks: const [],
+        now: now,
+      );
+
+      final windowedSlot =
+          proposal.slots.firstWhere((s) => s.taskId == windowed.id);
+      final earlierSlot =
+          proposal.slots.firstWhere((s) => s.taskId == earlier.id);
+
+      expect(windowedSlot.startTime, CivilDateTime(2026, 12, 7, 10, 0));
+      expect(
+        earlierSlot.endTime.minutesUntil(windowedSlot.startTime) >= 10 ||
+            windowedSlot.endTime.minutesUntil(earlierSlot.startTime) >= 10,
+        isTrue,
+      );
+    });
+
+    test('does not mark task ending at 24:00 on due date as overdue', () {
+      final defaults = AppConfig.defaults();
+      final cfg = AppConfig(
+        general: defaults.general.copyWith(
+          defaultBufferMinutes: 0,
+          defaultMinChunkMinutes: 15,
+        ),
+        googleCalendar: defaults.googleCalendar,
+        timeSlots: const [],
+      );
+      final scheduler = SchedulerService(cfg);
+      final task = Task.parseTodoLine(
+        '(A) Midnight finish dur:1h due:2026-12-07',
+        TaskSource.cli,
+      );
+      final now = CivilDateTime(2026, 12, 7, 23, 0);
+
+      final proposal = scheduler.proposeSchedule(
+        tasks: [task],
+        existingSlots: const [],
+        protectedBlocks: const [],
+        now: now,
+      );
+
+      expect(proposal.slots.single.endTime, CivilDateTime(2026, 12, 8, 0, 0));
+      expect(
+        proposal.warnings.where((w) => w.message.contains('past due date')),
+        isEmpty,
+      );
+    });
   });
 }
 

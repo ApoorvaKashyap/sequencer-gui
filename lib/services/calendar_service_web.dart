@@ -5,41 +5,8 @@ import '../models/config.dart';
 import '../models/schedule.dart';
 import '../models/task.dart';
 
-class CalendarSyncException implements Exception {
-  final String message;
-  const CalendarSyncException(this.message);
-
-  @override
-  String toString() => message;
-}
-
-List<CalendarConflict> detectGcalConflicts({
-  required List<Task> tasks,
-  required List<ScheduledSlot> localSlots,
-  required Map<String, OwnedGcalEvent> ownedEvents,
-}) {
-  final taskMap = <String, String>{
-    for (final t in tasks) t.id: t.description,
-  };
-  final conflicts = <CalendarConflict>[];
-  for (final slot in localSlots) {
-    final evId = slot.gcalEventId;
-    if (evId == null) continue;
-    final ev = ownedEvents[evId];
-    if (ev == null) continue;
-    if (ev.startTime != slot.startTime || ev.endTime != slot.endTime) {
-      conflicts.add(CalendarConflict(
-        slotId: slot.id,
-        taskDescription: taskMap[slot.taskId] ?? '(unknown task)',
-        localStart: slot.startTime,
-        localEnd: slot.endTime,
-        gcalStart: ev.startTime,
-        gcalEnd: ev.endTime,
-      ));
-    }
-  }
-  return conflicts;
-}
+export '../models/calendar_models.dart'
+    show CalendarSyncException, detectGcalConflicts;
 
 class GoogleCalendarService {
   final GoogleCalendarConfig config;
@@ -87,7 +54,9 @@ class GoogleCalendarService {
     );
   }
 
-  Future<CalendarSyncState> pullCalendarState({int horizonDays = 14}) async {
+  Future<CalendarSyncState> pullCalendarState({
+    int horizonDays = defaultPlanningHorizonDays,
+  }) async {
     throw const CalendarSyncException(
       'Google Calendar sync is only supported on native desktop/mobile builds.',
     );

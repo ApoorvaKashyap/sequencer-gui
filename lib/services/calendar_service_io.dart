@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -15,6 +16,9 @@ import '../models/schedule.dart';
 import '../models/task.dart';
 import 'file_utils_io.dart';
 
+export '../models/calendar_models.dart'
+    show CalendarSyncException, detectGcalConflicts;
+
 const String _gcalApiBase = 'https://www.googleapis.com/calendar/v3';
 const String _oauthAuthUrl = 'https://accounts.google.com/o/oauth2/v2/auth';
 const String _oauthTokenUrl = 'https://oauth2.googleapis.com/token';
@@ -24,12 +28,29 @@ const int _maxGcalPages = 100;
 const int _maxHttpAttempts = 3;
 const int _gcalConcurrency = 4;
 
-class CalendarSyncException implements Exception {
-  final String message;
-  const CalendarSyncException(this.message);
+Map<String, dynamic> _decodeJsonObject(String raw, String context) {
+  final dynamic decoded;
+  try {
+    decoded = jsonDecode(raw);
+  } catch (_) {
+    throw CalendarSyncException('$context returned invalid JSON.');
+  }
+  if (decoded is! Map<String, dynamic>) {
+    throw CalendarSyncException('$context must return a JSON object.');
+  }
+  return decoded;
+}
 
-  @override
-  String toString() => message;
+String _requireString(Map<String, dynamic> map, String key, String context) {
+  final val = map[key];
+  if (val is String && val.isNotEmpty) return val;
+  throw CalendarSyncException("$context missing valid '$key'.");
+}
+
+int _requireInt(Map<String, dynamic> map, String key, String context) {
+  final val = map[key];
+  if (val is num) return val.toInt();
+  throw CalendarSyncException("$context missing valid '$key'.");
 }
 
 class _OAuthClientSecret {
@@ -60,42 +81,128 @@ class _StoredToken {
       };
 
   factory _StoredToken.fromJson(Map<String, dynamic> json) {
+    final accessToken = _requireString(json, 'access_token', 'Stored OAuth token');
+    final rawExpiry = _requireString(json, 'expires_at_utc', 'Stored OAuth token');
+    final expiresAt = DateTime.tryParse(rawExpiry);
+    if (expiresAt == null) {
+      throw const CalendarSyncException(
+        'Stored OAuth token has invalid expires_at_utc.',
+      );
+    }
     return _StoredToken(
-      accessToken: json['access_token'] as String,
+      accessToken: accessToken,
       refreshToken: json['refresh_token'] as String?,
-      expiresAtUtc: DateTime.parse(json['expires_at_utc'] as String).toUtc(),
+      expiresAtUtc: expiresAt.toUtc(),
     );
   }
 }
 
-/// Detects Sequencer-owned events moved in Google Calendar relative to local [localSlots].
-List<CalendarConflict> detectGcalConflicts({
-  required List<Task> tasks,
-  required List<ScheduledSlot> localSlots,
-  required Map<String, OwnedGcalEvent> ownedEvents,
-}) {
-  final taskMap = <String, String>{
-    for (final t in tasks) t.id: t.description,
-  };
-  final conflicts = <CalendarConflict>[];
+const String _credentialsStorageKey = 'sequencer.gcal.credentials';
+const String _tokenStorageKey = 'sequencer.gcal.token';
 
-  for (final slot in localSlots) {
-    final evId = slot.gcalEventId;
-    if (evId == null) continue;
-    final ev = ownedEvents[evId];
-    if (ev == null) continue;
-    if (ev.startTime != slot.startTime || ev.endTime != slot.endTime) {
-      conflicts.add(CalendarConflict(
-        slotId: slot.id,
-        taskDescription: taskMap[slot.taskId] ?? '(unknown task)',
-        localStart: slot.startTime,
-        localEnd: slot.endTime,
-        gcalStart: ev.startTime,
-        gcalEnd: ev.endTime,
-      ));
+abstract interface class _SecretStore {
+  Future<bool> containsKey(String key);
+  Future<String?> read(String key);
+  Future<void> write(String key, String value);
+  Future<void> delete(String key);
+}
+
+class _FileSecretStore implements _SecretStore {
+  final String dirPath;
+  const _FileSecretStore(this.dirPath);
+
+  String _fileName(String key) => switch (key) {
+        _credentialsStorageKey => 'credentials.json',
+        _tokenStorageKey => 'token.json',
+        _ => throw ArgumentError.value(key, 'key', 'Unknown secret key'),
+      };
+
+  String _pathFor(String key) => p.join(dirPath, _fileName(key));
+
+  @override
+  Future<bool> containsKey(String key) => File(_pathFor(key)).exists();
+
+  @override
+  Future<String?> read(String key) async {
+    final file = File(_pathFor(key));
+    if (!await file.exists()) return null;
+    return file.readAsString();
+  }
+
+  @override
+  Future<void> write(String key, String value) async {
+    await writeFileAtomic(
+      _pathFor(key),
+      utf8.encode(value),
+      restrictPermissions: true,
+    );
+  }
+
+  @override
+  Future<void> delete(String key) async {
+    final file = File(_pathFor(key));
+    if (await file.exists()) {
+      await file.delete();
     }
   }
-  return conflicts;
+}
+
+class _KeychainSecretStore implements _SecretStore {
+  static const FlutterSecureStorage _storage = FlutterSecureStorage();
+  const _KeychainSecretStore();
+
+  Future<File?> _legacyFile(String key) async {
+    try {
+      final dir = await getApplicationSupportDirectory();
+      final name = switch (key) {
+        _credentialsStorageKey => 'credentials.json',
+        _tokenStorageKey => 'token.json',
+        _ => null,
+      };
+      if (name == null) return null;
+      final file = File(p.join(dir.path, name));
+      return await file.exists() ? file : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> _migrateLegacyIfNeeded(String key) async {
+    final legacy = await _legacyFile(key);
+    if (legacy == null) return null;
+    final raw = await legacy.readAsString();
+    await _storage.write(key: key, value: raw);
+    await legacy.delete().catchError((_) => legacy);
+    return raw;
+  }
+
+  @override
+  Future<bool> containsKey(String key) async {
+    if (await _storage.containsKey(key: key)) {
+      return true;
+    }
+    return await _legacyFile(key) != null;
+  }
+
+  @override
+  Future<String?> read(String key) async {
+    final existing = await _storage.read(key: key);
+    if (existing != null) return existing;
+    return _migrateLegacyIfNeeded(key);
+  }
+
+  @override
+  Future<void> write(String key, String value) =>
+      _storage.write(key: key, value: value);
+
+  @override
+  Future<void> delete(String key) async {
+    await _storage.delete(key: key);
+    final legacy = await _legacyFile(key);
+    if (legacy != null) {
+      await legacy.delete().catchError((_) => legacy);
+    }
+  }
 }
 
 class GoogleCalendarService {
@@ -104,6 +211,7 @@ class GoogleCalendarService {
   final String _apiBase;
   final String tokenUrl;
   final String? storageDirOverride;
+  late final _SecretStore _secrets;
   _StoredToken? _cachedToken;
   Future<String>? _refreshInFlight;
   int _tokenEpoch = 0;
@@ -115,31 +223,19 @@ class GoogleCalendarService {
     this.tokenUrl = _oauthTokenUrl,
     this.storageDirOverride,
   })  : _http = httpClient ?? http.Client(),
-        _apiBase = apiBase.replaceAll(RegExp(r'/+$'), '');
-
-  Future<String> _resolveStorageDir() async {
-    if (storageDirOverride != null) return storageDirOverride!;
-    final dir = await getApplicationSupportDirectory();
-    return dir.path;
-  }
-
-  Future<String> _credentialsFilePath() async =>
-      p.join(await _resolveStorageDir(), 'credentials.json');
-
-  Future<String> _tokenFilePath() async =>
-      p.join(await _resolveStorageDir(), 'token.json');
+        _apiBase = apiBase.replaceAll(RegExp(r'/+$'), ''),
+        _secrets = storageDirOverride != null
+            ? _FileSecretStore(storageDirOverride)
+            : const _KeychainSecretStore();
 
   void dispose() {
     _http.close();
   }
 
-  Future<bool> hasStoredToken() async {
-    return File(await _tokenFilePath()).exists();
-  }
+  Future<bool> hasStoredToken() => _secrets.containsKey(_tokenStorageKey);
 
-  Future<bool> hasClientCredentials() async {
-    return File(await _credentialsFilePath()).exists();
-  }
+  Future<bool> hasClientCredentials() =>
+      _secrets.containsKey(_credentialsStorageKey);
 
   Future<String?> getClientIdPreview() async {
     try {
@@ -152,7 +248,8 @@ class GoogleCalendarService {
     }
   }
 
-  /// Saves Google OAuth Desktop App credentials atomically with `0600` permissions on POSIX.
+  /// Saves Google OAuth Desktop App credentials to secure keychain/keystore storage
+  /// (or a `0600` file when [storageDirOverride] is set).
   Future<void> saveClientCredentials({
     required String clientId,
     required String clientSecret,
@@ -170,20 +267,13 @@ class GoogleCalendarService {
         'client_secret': cleanSecret,
       },
     });
-    await writeFileAtomic(
-      await _credentialsFilePath(),
-      utf8.encode(payload),
-      restrictPermissions: true,
-    );
+    await _secrets.write(_credentialsStorageKey, payload);
   }
 
   Future<void> clearToken() async {
     _tokenEpoch++;
     _cachedToken = null;
-    final file = File(await _tokenFilePath());
-    if (await file.exists()) {
-      await file.delete();
-    }
+    await _secrets.delete(_tokenStorageKey);
   }
 
   /// Extracts `(clientId, clientSecret)` from a Google Cloud Console `credentials.json` string.
@@ -223,15 +313,13 @@ class GoogleCalendarService {
   }
 
   Future<_OAuthClientSecret> _loadClientSecret() async {
-    final path = await _credentialsFilePath();
-    final file = File(path);
-    if (!await file.exists()) {
+    final content = await _secrets.read(_credentialsStorageKey);
+    if (content == null) {
       throw const CalendarSyncException(
         'No Google OAuth credentials configured. '
         'Enter your Desktop App OAuth Client ID and Secret in Settings.',
       );
     }
-    final content = await file.readAsString();
     final (clientId, clientSecret) = parseCredentialsJson(content);
     return _OAuthClientSecret(clientId: clientId, clientSecret: clientSecret);
   }
@@ -264,7 +352,15 @@ class GoogleCalendarService {
       if (onAuthUrlReady != null) {
         onAuthUrlReady(authUri);
       } else {
-        await launchUrl(authUri, mode: LaunchMode.externalApplication);
+        final launched = await launchUrl(
+          authUri,
+          mode: LaunchMode.externalApplication,
+        );
+        if (!launched) {
+          throw const CalendarSyncException(
+            'Could not open a web browser for Google OAuth2 authorization.',
+          );
+        }
       }
 
       final code = await _receiveOAuthCallback(server, oauthState);
@@ -410,36 +506,32 @@ class GoogleCalendarService {
       ),
     );
     _ensureSuccess(resp, 'OAuth token exchange');
-    final json = jsonDecode(resp.body) as Map<String, dynamic>;
-    final expiresIn = (json['expires_in'] as num).toInt();
+    final json = _decodeJsonObject(resp.body, 'OAuth token exchange');
+    final expiresIn = _requireInt(json, 'expires_in', 'OAuth token exchange');
     final stored = _StoredToken(
-      accessToken: json['access_token'] as String,
+      accessToken: _requireString(json, 'access_token', 'OAuth token exchange'),
       refreshToken: json['refresh_token'] as String?,
       expiresAtUtc:
           DateTime.now().toUtc().add(Duration(seconds: max(expiresIn - 60, 0))),
     );
     final encoded = const JsonEncoder.withIndent('  ').convert(stored.toJson());
-    await writeFileAtomic(
-      await _tokenFilePath(),
-      utf8.encode(encoded),
-      restrictPermissions: true,
-    );
+    await _secrets.write(_tokenStorageKey, encoded);
     _cachedToken = stored;
   }
 
   Future<String> _validAccessToken() async {
     var token = _cachedToken;
     if (token == null) {
-      final path = await _tokenFilePath();
-      final file = File(path);
-      if (!await file.exists()) {
+      final raw = await _secrets.read(_tokenStorageKey);
+      if (raw == null) {
         throw const CalendarSyncException(
           'No OAuth token found. Please sign in to Google Calendar in Settings.',
         );
       }
       try {
-        final raw = await file.readAsString();
-        token = _StoredToken.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+        token = _StoredToken.fromJson(
+          _decodeJsonObject(raw, 'Stored OAuth token'),
+        );
       } catch (_) {
         throw const CalendarSyncException(
           'Stored OAuth token is invalid. Please sign in again.',
@@ -489,12 +581,14 @@ class GoogleCalendarService {
       ),
     );
     _ensureSuccess(resp, 'OAuth token refresh');
-    final json = jsonDecode(resp.body) as Map<String, dynamic>;
-    final expiresIn = (json['expires_in'] as num).toInt();
-    token.accessToken = json['access_token'] as String;
+    final json = _decodeJsonObject(resp.body, 'OAuth token refresh');
+    final expiresIn = _requireInt(json, 'expires_in', 'OAuth token refresh');
+    token.accessToken =
+        _requireString(json, 'access_token', 'OAuth token refresh');
     token.expiresAtUtc =
         DateTime.now().toUtc().add(Duration(seconds: max(expiresIn - 60, 0)));
-    if (json['refresh_token'] is String) {
+    if (json['refresh_token'] is String &&
+        (json['refresh_token'] as String).isNotEmpty) {
       token.refreshToken = json['refresh_token'] as String;
     }
 
@@ -505,24 +599,23 @@ class GoogleCalendarService {
     }
 
     final encoded = const JsonEncoder.withIndent('  ').convert(token.toJson());
-    await writeFileAtomic(
-      await _tokenFilePath(),
-      utf8.encode(encoded),
-      restrictPermissions: true,
-    );
+    await _secrets.write(_tokenStorageKey, encoded);
     _cachedToken = token;
     return token.accessToken;
   }
 
   /// Pulls events over the next [horizonDays] across configured (or all) calendars.
-  Future<CalendarSyncState> pullCalendarState({int horizonDays = 14}) async {
+  Future<CalendarSyncState> pullCalendarState({
+    int horizonDays = defaultPlanningHorizonDays,
+  }) async {
     final accessToken = await _validAccessToken();
     final calendars = <(String id, bool isTarget, bool includeNonOwned)>[];
 
     if (config.readCalendarIds.isEmpty) {
       final all = await _listAllCalendars(accessToken);
       for (final c in all) {
-        final id = c['id'] as String;
+        final id = c['id'];
+        if (id is! String || id.isEmpty) continue;
         final isPrimary = (c['primary'] as bool?) ?? false;
         final isTarget = id == config.targetCalendarId ||
             (config.targetCalendarId == 'primary' && isPrimary);
@@ -618,7 +711,7 @@ class GoogleCalendarService {
         ),
       );
       if (resp.statusCode >= 200 && resp.statusCode < 300) {
-        final json = jsonDecode(resp.body) as Map<String, dynamic>;
+        final json = _decodeJsonObject(resp.body, 'Resolve primary calendar');
         return json['id'] as String?;
       }
     } catch (_) {}
@@ -772,7 +865,7 @@ class GoogleCalendarService {
         ),
       );
       _ensureSuccess(resp, 'List calendars');
-      final json = jsonDecode(resp.body) as Map<String, dynamic>;
+      final json = _decodeJsonObject(resp.body, 'List calendars');
       final items = (json['items'] as List?) ?? const [];
       for (final item in items) {
         if (item is Map<String, dynamic>) entries.add(item);
@@ -812,7 +905,7 @@ class GoogleCalendarService {
         ),
       );
       _ensureSuccess(resp, 'Fetch calendar events');
-      final json = jsonDecode(resp.body) as Map<String, dynamic>;
+      final json = _decodeJsonObject(resp.body, 'Fetch calendar events');
       final items = (json['items'] as List?) ?? const [];
       for (final item in items) {
         if (item is Map<String, dynamic>) itemsOut.add(item);
@@ -841,7 +934,7 @@ class GoogleCalendarService {
       ),
     );
     _ensureSuccess(resp, 'Create GCal event');
-    return jsonDecode(resp.body) as Map<String, dynamic>;
+    return _decodeJsonObject(resp.body, 'Create GCal event');
   }
 
   Future<void> _deleteEvent({
@@ -910,12 +1003,8 @@ class GoogleCalendarService {
 
     final isOwnedByProp =
         isTargetCalendar && privateProps?['sequencer_owned'] == 'true';
-    final isOwnedByMarker = isTargetCalendar &&
-        config.ownershipMarker.isNotEmpty &&
-        desc.contains(config.ownershipMarker) &&
-        _extractTaskId(desc) != null;
 
-    if (isOwnedByProp || isOwnedByMarker) {
+    if (isOwnedByProp) {
       final eventId = eventJson['id'] as String?;
       if (eventId != null) {
         final taskId = (privateProps?['sequencer_task_id'] as String?) ??
@@ -988,25 +1077,28 @@ class GoogleCalendarService {
       final startLocal = startUtc.toLocal();
       final endLocal = endUtc.toLocal();
 
-      return (
-        CivilDateTime(
-          startLocal.year,
-          startLocal.month,
-          startLocal.day,
-          startLocal.hour,
-          startLocal.minute,
-          startLocal.second,
-        ),
-        CivilDateTime(
-          endLocal.year,
-          endLocal.month,
-          endLocal.day,
-          endLocal.hour,
-          endLocal.minute,
-          endLocal.second,
-        ),
-        elapsedMinutes,
+      final startCivil = CivilDateTime(
+        startLocal.year,
+        startLocal.month,
+        startLocal.day,
+        startLocal.hour,
+        startLocal.minute,
+        startLocal.second,
       );
+      var endCivil = CivilDateTime(
+        endLocal.year,
+        endLocal.month,
+        endLocal.day,
+        endLocal.hour,
+        endLocal.minute,
+        endLocal.second,
+      );
+      // Guard against DST fall-back folds collapsing or inverting civil endpoints.
+      if (endUtc.isAfter(startUtc) && endCivil <= startCivil) {
+        endCivil = startCivil.addMinutes(max(elapsedMinutes, 1));
+      }
+
+      return (startCivil, endCivil, elapsedMinutes);
     }
 
     final startDateStr = startObj?['date'] as String?;
@@ -1055,9 +1147,8 @@ class GoogleCalendarService {
         tok.startsWith('dur:') ||
         tok.startsWith('due:') ||
         tok.startsWith('split:') ||
-        tok.startsWith('window:') ||
-        (tok.startsWith('+') && tok.length > 1) ||
-        (tok.startsWith('@') && tok.length > 1));
+        tok.startsWith('minchunk:') ||
+        tok.startsWith('window:'));
     return hasPriority || hasTags;
   }
 

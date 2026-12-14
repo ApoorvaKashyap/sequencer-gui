@@ -27,18 +27,25 @@ class _SettingsViewState extends State<SettingsView> {
     _targetCalController = TextEditingController();
     _readCalsController = TextEditingController();
     _markerController = TextEditingController();
+    widget.controller.addListener(_onControllerChanged);
     _syncFromController();
   }
 
   @override
   void didUpdateWidget(covariant SettingsView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.controller != widget.controller ||
-        (!_dirty && !identical(_lastSyncedConfig, widget.controller.config))) {
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onControllerChanged);
+      widget.controller.addListener(_onControllerChanged);
+      _dirty = false;
       _syncFromController();
-      if (oldWidget.controller != widget.controller) {
-        _dirty = false;
-      }
+    }
+  }
+
+  void _onControllerChanged() {
+    if (!mounted) return;
+    if (!_dirty && !identical(_lastSyncedConfig, widget.controller.config)) {
+      setState(_syncFromController);
     }
   }
 
@@ -60,6 +67,7 @@ class _SettingsViewState extends State<SettingsView> {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onControllerChanged);
     _targetCalController.dispose();
     _readCalsController.dispose();
     _markerController.dispose();
@@ -201,6 +209,7 @@ class _SettingsViewState extends State<SettingsView> {
     final g = _draft.general;
     final gcal = _draft.googleCalendar;
     final isBusy = widget.controller.isBusy;
+    final isAuthBusy = isBusy || widget.controller.isAuthenticating;
     final gcalSupported = widget.controller.supportsGoogleCalendar;
 
     return ListView(
@@ -407,7 +416,7 @@ class _SettingsViewState extends State<SettingsView> {
                     runSpacing: 8,
                     children: [
                       OutlinedButton.icon(
-                        onPressed: isBusy ? null : _configureCredentials,
+                        onPressed: isAuthBusy ? null : _configureCredentials,
                         icon: const Icon(Icons.key_outlined, size: 18),
                         label: Text(
                           widget.controller.hasOAuthCredentials
@@ -416,18 +425,18 @@ class _SettingsViewState extends State<SettingsView> {
                         ),
                       ),
                       OutlinedButton.icon(
-                        onPressed: isBusy ? null : _signInWithGoogle,
+                        onPressed: isAuthBusy ? null : _signInWithGoogle,
                         icon: const Icon(Icons.login, size: 18),
                         label: const Text('Sign In with Google'),
                       ),
                       if (widget.controller.hasOAuthToken)
                         TextButton.icon(
-                          onPressed: isBusy ? null : _signOut,
+                          onPressed: isAuthBusy ? null : _signOut,
                           icon: const Icon(Icons.logout, size: 18),
                           label: const Text('Sign Out'),
                         ),
                       FilledButton.tonalIcon(
-                        onPressed: isBusy
+                        onPressed: isAuthBusy
                             ? null
                             : widget.controller.syncGoogleCalendar,
                         icon: const Icon(Icons.sync, size: 18),

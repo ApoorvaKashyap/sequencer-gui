@@ -115,8 +115,28 @@ void main() {
       await controller.refreshData();
       expect(controller.statusMessage, 'Reloaded tasks and schedule.');
 
+      // External deletion followed by refreshData updates/clears stale proposal.
+      await store.deleteTask(t1.id);
+      await store.deleteTask(t2.id);
+      await controller.refreshData();
+      expect(controller.proposal, isNull);
+
       controller.dispose();
       controller.jumpToToday();
+    });
+
+    test('InMemoryTaskStore sorts open tasks and sets completedDate', () async {
+      final store = InMemoryTaskStore();
+      final low = Task.parseTodoLine('(C) Low dur:30m', TaskSource.gui);
+      final high = Task.parseTodoLine('(A) High dur:30m', TaskSource.gui);
+      await store.insertTask(low);
+      await store.insertTask(high);
+
+      final open = await store.listOpenTasks();
+      expect(open.map((t) => t.id).toList(), [high.id, low.id]);
+
+      await store.markTaskCompleted(high.id);
+      expect((await store.listOpenTasks()).single.id, low.id);
     });
   });
 }

@@ -79,7 +79,7 @@ class _AppShellState extends State<AppShell> {
                 );
               }
             }
-          } else {
+          } else if (choice == ConflictResolutionChoice.keepLocal) {
             widget.controller.resolveConflictsKeepLocal();
           }
         } finally {
@@ -118,13 +118,13 @@ class _AppShellState extends State<AppShell> {
     if (_showingAddTaskDialog || widget.controller.isBusy) return;
     _showingAddTaskDialog = true;
     try {
-      final line = await showDialog<String>(
+      final task = await showDialog<Task>(
         context: context,
         builder: (_) => const AddTaskDialog(),
       );
-      if (line != null && line.trim().isNotEmpty) {
+      if (task != null) {
         try {
-          await widget.controller.addTaskFromLine(line);
+          await widget.controller.addTask(task);
         } on TaskParseException catch (e) {
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
@@ -146,45 +146,47 @@ class _AppShellState extends State<AppShell> {
 
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: widget.controller,
-      builder: (context, _) {
-        final ctrl = widget.controller;
-        final proposalCount = ctrl.proposal?.diffs.length ?? 0;
+    final ctrl = widget.controller;
 
-        return CallbackShortcuts(
-          bindings: {
-            const SingleActivator(LogicalKeyboardKey.digit1, control: true):
-                () => ctrl.setActiveTab(AppTab.week),
-            const SingleActivator(LogicalKeyboardKey.digit2, control: true):
-                () => ctrl.setActiveTab(AppTab.tasks),
-            const SingleActivator(LogicalKeyboardKey.digit3, control: true):
-                () => ctrl.setActiveTab(AppTab.settings),
-            const SingleActivator(LogicalKeyboardKey.digit4, control: true):
-                () => ctrl.setActiveTab(AppTab.preview),
-            const SingleActivator(LogicalKeyboardKey.keyN, control: true): () {
-              if (ctrl.initialized && !ctrl.isBusy) {
-                _openAddTaskDialog();
-              }
-            },
-            const SingleActivator(LogicalKeyboardKey.keyR, control: true): () {
-              if (ctrl.initialized && !ctrl.isBusy) {
-                ctrl.refreshData();
-              }
-            },
-            const SingleActivator(LogicalKeyboardKey.keyG, control: true): () {
-              if (ctrl.initialized &&
-                  !ctrl.isBusy &&
-                  ctrl.supportsGoogleCalendar) {
-                ctrl.syncGoogleCalendar();
-              }
-            },
-          },
-          child: Focus(
-            autofocus: true,
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final isDesktop = constraints.maxWidth >= 1024;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.digit1, control: true): () {
+          if (ctrl.initialized) ctrl.setActiveTab(AppTab.week);
+        },
+        const SingleActivator(LogicalKeyboardKey.digit2, control: true): () {
+          if (ctrl.initialized) ctrl.setActiveTab(AppTab.tasks);
+        },
+        const SingleActivator(LogicalKeyboardKey.digit3, control: true): () {
+          if (ctrl.initialized) ctrl.setActiveTab(AppTab.settings);
+        },
+        const SingleActivator(LogicalKeyboardKey.digit4, control: true): () {
+          if (ctrl.initialized) ctrl.setActiveTab(AppTab.preview);
+        },
+        const SingleActivator(LogicalKeyboardKey.keyN, control: true): () {
+          if (ctrl.initialized && !ctrl.isBusy) {
+            _openAddTaskDialog();
+          }
+        },
+        const SingleActivator(LogicalKeyboardKey.keyR, control: true): () {
+          if (ctrl.initialized && !ctrl.isBusy) {
+            ctrl.refreshData();
+          }
+        },
+        const SingleActivator(LogicalKeyboardKey.keyG, control: true): () {
+          if (ctrl.initialized && !ctrl.isBusy && ctrl.supportsGoogleCalendar) {
+            ctrl.syncGoogleCalendar();
+          }
+        },
+      },
+      child: Focus(
+        autofocus: true,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final isDesktop = constraints.maxWidth >= 1024;
+            return ListenableBuilder(
+              listenable: ctrl,
+              builder: (context, _) {
+                final proposalCount = ctrl.proposal?.diffs.length ?? 0;
                 return Scaffold(
                   body: !ctrl.initialized
                       ? _StartupStateView(controller: ctrl)
@@ -205,22 +207,40 @@ class _AppShellState extends State<AppShell> {
                                       onQuickAdd: _submitQuickAdd,
                                       isCompact: !isDesktop,
                                     ),
-                                    if (ctrl.isBusy)
+                                    if (ctrl.isBusy || ctrl.isAuthenticating)
                                       const LinearProgressIndicator(minHeight: 2),
                                     Expanded(
                                       child: IndexedStack(
                                         index: ctrl.activeTab.index,
                                         children: [
-                                          WeekView(
+                                          _ActiveTabPane(
                                             controller: ctrl,
-                                            onAddTask: _openAddTaskDialog,
+                                            tab: AppTab.week,
+                                            builder: (_) => WeekView(
+                                              controller: ctrl,
+                                              onAddTask: _openAddTaskDialog,
+                                            ),
                                           ),
-                                          TasksView(
+                                          _ActiveTabPane(
                                             controller: ctrl,
-                                            onAddTask: _openAddTaskDialog,
+                                            tab: AppTab.tasks,
+                                            builder: (_) => TasksView(
+                                              controller: ctrl,
+                                              onAddTask: _openAddTaskDialog,
+                                            ),
                                           ),
-                                          SettingsView(controller: ctrl),
-                                          PreviewView(controller: ctrl),
+                                          _ActiveTabPane(
+                                            controller: ctrl,
+                                            tab: AppTab.settings,
+                                            builder: (_) =>
+                                                SettingsView(controller: ctrl),
+                                          ),
+                                          _ActiveTabPane(
+                                            controller: ctrl,
+                                            tab: AppTab.preview,
+                                            builder: (_) =>
+                                                PreviewView(controller: ctrl),
+                                          ),
                                         ],
                                       ),
                                     ),
@@ -284,10 +304,10 @@ class _AppShellState extends State<AppShell> {
                         ),
                 );
               },
-            ),
-          ),
-        );
-      },
+            );
+          },
+        ),
+      ),
     );
   }
 
@@ -743,5 +763,42 @@ class _StatusBar extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+/// Caches inactive tab subtrees inside [IndexedStack] so background tabs don't rebuild on every tick.
+class _ActiveTabPane extends StatefulWidget {
+  final AppController controller;
+  final AppTab tab;
+  final WidgetBuilder builder;
+
+  const _ActiveTabPane({
+    required this.controller,
+    required this.tab,
+    required this.builder,
+  });
+
+  @override
+  State<_ActiveTabPane> createState() => _ActiveTabPaneState();
+}
+
+class _ActiveTabPaneState extends State<_ActiveTabPane> {
+  Widget? _cached;
+
+  @override
+  void didUpdateWidget(covariant _ActiveTabPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller ||
+        oldWidget.tab != widget.tab) {
+      _cached = null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_cached == null || widget.controller.activeTab == widget.tab) {
+      _cached = widget.builder(context);
+    }
+    return _cached!;
   }
 }

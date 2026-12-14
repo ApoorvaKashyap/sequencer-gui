@@ -369,7 +369,7 @@ class Task {
             isSplittable = _parseBool(val);
             continue;
           case 'window':
-            preferredWindow = _parseWindow(val);
+            preferredWindow = parseWindow(val);
             continue;
         }
       }
@@ -398,6 +398,43 @@ class Task {
       source: source,
       rawTodoLine: rawTodoLine,
     );
+  }
+
+  /// Creates a task directly from structured fields without re-parsing [description] as todo.txt.
+  factory Task.fromStructured({
+    required String description,
+    String? priority,
+    CivilDate? dueDate,
+    int durationMinutes = 30,
+    bool isSplittable = true,
+    int? minChunkMinutes,
+    TimeWindow? preferredWindow,
+    List<String> projects = const [],
+    List<String> contexts = const [],
+    TaskSource source = TaskSource.gui,
+    Uuid? uuid,
+  }) {
+    final cleanDesc = sanitizeText(description).trim();
+    if (cleanDesc.isEmpty) {
+      throw const TaskParseException('Task description cannot be empty');
+    }
+    final draft = Task(
+      id: (uuid ?? const Uuid()).v4(),
+      description: cleanDesc,
+      priority: priority,
+      completed: false,
+      createdDate: CivilDate.today(),
+      dueDate: dueDate,
+      durationMinutes: durationMinutes,
+      isSplittable: isSplittable,
+      minChunkMinutes: isSplittable ? minChunkMinutes : null,
+      preferredWindow: preferredWindow,
+      projects: List.unmodifiable(projects),
+      contexts: List.unmodifiable(contexts),
+      source: source,
+      rawTodoLine: '',
+    );
+    return draft.copyWith(rawTodoLine: draft.toTodoLine());
   }
 
   /// Formats the task back into an extended todo.txt string.
@@ -569,7 +606,7 @@ class Task {
     };
   }
 
-  static TimeWindow _parseWindow(String input) {
+  static TimeWindow parseWindow(String input) {
     final dashIdx = input.indexOf('-');
     if (dashIdx <= 0 || dashIdx >= input.length - 1) {
       throw TaskParseException(

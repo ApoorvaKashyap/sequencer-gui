@@ -1,5 +1,8 @@
 import 'task.dart';
 
+/// Default scheduling & Google Calendar sync planning horizon in days.
+const int defaultPlanningHorizonDays = 14;
+
 /// Timezone-naive civil date-time (`YYYY-MM-DDTHH:MM:SS`).
 /// Backed by a UTC [DateTime] for exact calendar-minute arithmetic without DST drift.
 class CivilDateTime implements Comparable<CivilDateTime> {

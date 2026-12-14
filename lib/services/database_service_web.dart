@@ -21,17 +21,16 @@ class DatabaseService {
 }
 
 class WebTaskStore implements TaskStore {
-  final List<Task> _tasks;
-  List<ScheduledSlot> _slots;
-  AppConfig _config;
+  final InMemoryTaskStore _inner;
 
-  WebTaskStore._(this._tasks, this._slots, this._config);
+  WebTaskStore._(this._inner);
 
   factory WebTaskStore.load() {
-    final tasks = _readTasks();
-    final slots = _readSlots();
-    final config = _readConfig();
-    return WebTaskStore._(tasks, slots, config);
+    return WebTaskStore._(InMemoryTaskStore(
+      tasks: _readTasks(),
+      slots: _readSlots(),
+      config: _readConfig(),
+    ));
   }
 
   static List<Task> _readTasks() {
@@ -77,83 +76,63 @@ class WebTaskStore implements TaskStore {
   }
 
   void _persistTasks() {
-    try {
-      web.window.localStorage.setItem(
-        _tasksKey,
-        jsonEncode(_tasks.map((t) => t.toJson()).toList()),
-      );
-    } catch (_) {}
+    web.window.localStorage.setItem(
+      _tasksKey,
+      jsonEncode(_inner.rawTasks.map((t) => t.toJson()).toList()),
+    );
   }
 
   void _persistSlots() {
-    try {
-      web.window.localStorage.setItem(
-        _slotsKey,
-        jsonEncode(_slots.map((s) => s.toJson()).toList()),
-      );
-    } catch (_) {}
+    web.window.localStorage.setItem(
+      _slotsKey,
+      jsonEncode(_inner.rawSlots.map((s) => s.toJson()).toList()),
+    );
   }
 
-  void _persistConfig() {
-    try {
-      web.window.localStorage.setItem(
-        _configKey,
-        jsonEncode(_config.toJson()),
-      );
-    } catch (_) {}
+  void _persistConfig(AppConfig config) {
+    web.window.localStorage.setItem(
+      _configKey,
+      jsonEncode(config.toJson()),
+    );
   }
 
   @override
   Future<void> insertTask(Task task) async {
-    _tasks.removeWhere((t) => t.id == task.id);
-    _tasks.add(task);
+    await _inner.insertTask(task);
     _persistTasks();
   }
 
   @override
   Future<int> insertNewImportedTasks(List<Task> tasks) async {
-    var count = 0;
-    final existing =
-        _tasks.where((t) => !t.completed).map((t) => t.rawTodoLine).toSet();
-    for (final t in tasks) {
-      if (existing.add(t.rawTodoLine)) {
-        _tasks.add(t);
-        count++;
-      }
-    }
+    final count = await _inner.insertNewImportedTasks(tasks);
     if (count > 0) _persistTasks();
     return count;
   }
 
   @override
-  Future<List<Task>> listOpenTasks() async =>
-      _tasks.where((t) => !t.completed).toList();
+  Future<List<Task>> listOpenTasks() => _inner.listOpenTasks();
 
   @override
   Future<void> markTaskCompleted(String taskId) async {
-    final idx = _tasks.indexWhere((t) => t.id == taskId);
-    if (idx != -1) {
-      _tasks[idx] = _tasks[idx].copyWith(completed: true);
-    }
-    _slots.removeWhere((s) => s.taskId == taskId);
+    await _inner.markTaskCompleted(taskId);
     _persistTasks();
     _persistSlots();
   }
 
   @override
   Future<void> deleteTask(String taskId) async {
-    _tasks.removeWhere((t) => t.id == taskId);
-    _slots.removeWhere((s) => s.taskId == taskId);
+    await _inner.deleteTask(taskId);
     _persistTasks();
     _persistSlots();
   }
 
   @override
-  Future<List<ScheduledSlot>> listScheduledSlots() async => List.of(_slots);
+  Future<List<ScheduledSlot>> listScheduledSlots() =>
+      _inner.listScheduledSlots();
 
   @override
   Future<void> replaceScheduledSlots(List<ScheduledSlot> slots) async {
-    _slots = List.of(slots);
+    await _inner.replaceScheduledSlots(slots);
     _persistSlots();
   }
 
@@ -162,35 +141,19 @@ class WebTaskStore implements TaskStore {
     List<(String, CivilDateTime, CivilDateTime)> updates,
   ) async {
     if (updates.isEmpty) return;
-    final byId = {for (final (id, start, end) in updates) id: (start, end)};
-    _slots = [
-      for (final slot in _slots)
-        if (byId[slot.id] case final updated?)
-          ScheduledSlot(
-            id: slot.id,
-            taskId: slot.taskId,
-            startTime: updated.$1,
-            endTime: updated.$2,
-            chunkIndex: slot.chunkIndex,
-            gcalEventId: slot.gcalEventId,
-            hasSoftWarning: false,
-          )
-        else
-          slot,
-    ];
+    await _inner.applyGcalSlotUpdates(updates);
     _persistSlots();
   }
 
   @override
-  Future<AppConfig> loadConfig() async => _config;
+  Future<AppConfig> loadConfig() => _inner.loadConfig();
 
   @override
   Future<void> saveConfig(AppConfig config) async {
-    config.validate();
-    _config = config;
-    _persistConfig();
+    await _inner.saveConfig(config);
+    _persistConfig(config);
   }
 
   @override
-  Future<void> close() async {}
+  Future<void> close() => _inner.close();
 }

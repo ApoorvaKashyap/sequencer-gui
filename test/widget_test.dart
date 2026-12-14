@@ -48,6 +48,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('General Scheduling'), findsOneWidget);
 
+    // Structured Form keeps literal todo-like tokens in description untouched
+    await tester.tap(find.text('Tasks'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Add Task'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Structured Form'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Description *'),
+      '2026-12-20 Fix dur:invalid @home',
+    );
+    await tester.tap(find.widgetWithText(FilledButton, 'Add Task').last);
+    await tester.pumpAndSettle();
+    expect(find.text('2026-12-20 Fix dur:invalid @home'), findsOneWidget);
+
     controller.dispose();
   });
 }

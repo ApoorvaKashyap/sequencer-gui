@@ -19,6 +19,7 @@ class AppController extends ChangeNotifier {
   AppTab _activeTab = AppTab.week;
   bool _initialized = false;
   bool _isBusy = false;
+  bool _isAuthenticating = false;
   String? _initError;
   String _statusMessage = 'Initializing...';
 
@@ -26,7 +27,6 @@ class AppController extends ChangeNotifier {
   List<ScheduledSlot> _slots = const [];
   CalendarSyncState _gcalState = const CalendarSyncState();
   List<CalendarConflict> _pendingConflicts = const [];
-  bool _hasSyncedGcal = false;
 
   ScheduleProposal? _proposal;
   final Set<String> _deferredTaskIds = {};
@@ -44,6 +44,7 @@ class AppController extends ChangeNotifier {
 
   bool get initialized => _initialized;
   bool get isBusy => _isBusy;
+  bool get isAuthenticating => _isAuthenticating;
   String? get initError => _initError;
   String get statusMessage => _statusMessage;
   AppTab get activeTab => _activeTab;
@@ -100,7 +101,6 @@ class AppController extends ChangeNotifier {
     _proposal = null;
     _deferredTaskIds.clear();
     _pendingConflicts = const [];
-    _hasSyncedGcal = false;
     _statusMessage = 'Initializing...';
     notifyListeners();
     try {
@@ -157,6 +157,15 @@ class AppController extends ChangeNotifier {
     notifyListeners();
     try {
       await _refreshDataInternal();
+      if (_proposal != null) {
+        final openIds = _tasks.map((t) => t.id).toSet();
+        _deferredTaskIds.removeWhere((id) => !openIds.contains(id));
+        if (_tasks.isEmpty) {
+          _proposal = null;
+        } else {
+          await _rebuildProposalInternal(navigateToPreview: false);
+        }
+      }
       _statusMessage = 'Reloaded tasks and schedule.';
     } catch (e) {
       _statusMessage = 'Failed to reload data: $e';
@@ -167,14 +176,19 @@ class AppController extends ChangeNotifier {
   }
 
   Future<Task?> addTaskFromLine(String rawLine) async {
-    if (_isBusy || _disposed) return null;
-    final db = _db;
-    if (db == null) return null;
+    if (_isBusy || _disposed || _db == null) return null;
     final task = Task.parseTodoLine(
       rawLine,
       TaskSource.gui,
       allowCompleted: false,
     );
+    return addTask(task);
+  }
+
+  Future<Task?> addTask(Task task) async {
+    if (_isBusy || _disposed) return null;
+    final db = _db;
+    if (db == null) return null;
     _isBusy = true;
     notifyListeners();
     try {
@@ -425,17 +439,15 @@ class AppController extends ChangeNotifier {
             _gcalService ?? GoogleCalendarService(_config.googleCalendar);
         _gcalService = gcal;
         try {
-          var existingOwned = _gcalState.ownedEvents;
-          if (!_hasSyncedGcal) {
-            final freshState = await gcal.pullCalendarState(horizonDays: 14);
-            _gcalState = freshState;
-            _hasSyncedGcal = true;
-            existingOwned = freshState.ownedEvents;
-          }
+          final freshState = await gcal.pullCalendarState(
+            horizonDays: defaultPlanningHorizonDays,
+          );
+          await db.insertNewImportedTasks(freshState.importedTasks);
+          _gcalState = freshState;
           finalSlots = await gcal.pushSchedule(
             tasks: _tasks,
             slots: proposal.slots,
-            existingOwned: existingOwned,
+            existingOwned: freshState.ownedEvents,
           );
         } catch (e) {
           pushErr = e.toString();
@@ -528,10 +540,11 @@ class AppController extends ChangeNotifier {
       final gcal =
           _gcalService ?? GoogleCalendarService(_config.googleCalendar);
       _gcalService = gcal;
-      final state = await gcal.pullCalendarState(horizonDays: 14);
+      final state = await gcal.pullCalendarState(
+        horizonDays: defaultPlanningHorizonDays,
+      );
       final imported = await db.insertNewImportedTasks(state.importedTasks);
       _gcalState = state;
-      _hasSyncedGcal = true;
       await _refreshDataInternal();
 
       final conflicts = detectGcalConflicts(
@@ -578,13 +591,13 @@ class AppController extends ChangeNotifier {
     required String clientId,
     required String clientSecret,
   }) async {
-    if (_isBusy || _disposed) return;
+    if (_isBusy || _isAuthenticating || _disposed) return;
     if (!supportsGoogleCalendar) {
       throw const CalendarSyncException(
         'Google Calendar credentials are only supported on native Android and Linux builds.',
       );
     }
-    _isBusy = true;
+    _isAuthenticating = true;
     notifyListeners();
     final gcal = GoogleCalendarService(_config.googleCalendar);
     try {
@@ -599,14 +612,14 @@ class AppController extends ChangeNotifier {
       rethrow;
     } finally {
       gcal.dispose();
-      _isBusy = false;
+      _isAuthenticating = false;
       notifyListeners();
     }
   }
 
   Future<void> signOutGoogleCalendar() async {
-    if (_isBusy || _disposed) return;
-    _isBusy = true;
+    if (_isBusy || _isAuthenticating || _disposed) return;
+    _isAuthenticating = true;
     notifyListeners();
     final createdTemp = _gcalService == null;
     final gcal = _gcalService ?? GoogleCalendarService(_config.googleCalendar);
@@ -614,7 +627,7 @@ class AppController extends ChangeNotifier {
       await gcal.clearToken();
       _gcalState = const CalendarSyncState();
       _pendingConflicts = const [];
-      _hasSyncedGcal = false;
+      _rebuildGcalService();
       await refreshAuthStatus();
       _statusMessage = 'Signed out of Google Calendar.';
     } catch (e) {
@@ -624,20 +637,20 @@ class AppController extends ChangeNotifier {
       if (createdTemp) {
         gcal.dispose();
       }
-      _isBusy = false;
+      _isAuthenticating = false;
       notifyListeners();
     }
   }
 
   Future<void> authenticateGoogleCalendar() async {
-    if (_isBusy || _disposed) return;
+    if (_isAuthenticating || _disposed) return;
     if (!supportsGoogleCalendar) {
       _statusMessage =
           'Google Calendar OAuth2 is only supported on native Android and Linux builds.';
       notifyListeners();
       return;
     }
-    _isBusy = true;
+    _isAuthenticating = true;
     _statusMessage = 'Waiting for Google OAuth2 authorization in browser...';
     notifyListeners();
     try {
@@ -647,13 +660,13 @@ class AppController extends ChangeNotifier {
       } finally {
         gcal.dispose();
       }
-      _hasSyncedGcal = false;
+      _rebuildGcalService();
       await refreshAuthStatus();
       _statusMessage = 'Google Calendar authorized and token saved securely.';
     } catch (e) {
       _statusMessage = 'OAuth2 authorization failed: $e';
     } finally {
-      _isBusy = false;
+      _isAuthenticating = false;
       notifyListeners();
     }
   }
@@ -701,7 +714,6 @@ class AppController extends ChangeNotifier {
     try {
       await db.saveConfig(updated);
       _config = updated;
-      _hasSyncedGcal = false;
       if (!_config.googleCalendar.enabled) {
         _gcalState = const CalendarSyncState();
         _pendingConflicts = const [];

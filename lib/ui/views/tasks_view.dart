@@ -81,10 +81,10 @@ class _TasksViewState extends State<TasksView> {
   Widget build(BuildContext context) {
     final tasks = widget.controller.tasks;
     final isBusy = widget.controller.isBusy;
-    final filtered = _searchQuery.trim().isEmpty
+    final q = _searchQuery.trim().toLowerCase();
+    final filtered = q.isEmpty
         ? tasks
         : tasks.where((t) {
-            final q = _searchQuery.toLowerCase();
             return t.description.toLowerCase().contains(q) ||
                 t.rawTodoLine.toLowerCase().contains(q);
           }).toList();

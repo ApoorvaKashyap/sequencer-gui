@@ -192,7 +192,8 @@ class DatabaseService implements TaskStore {
       final existingRows = await txn.query(
         'tasks',
         columns: ['raw_todo_line'],
-        where: 'completed = 0',
+        where: 'completed = 0 OR source = ?',
+        whereArgs: [TaskSource.gcal.wireValue],
       );
       final seen = <String>{
         for (final r in existingRows) r['raw_todo_line'] as String,

@@ -18,10 +18,39 @@ abstract interface class TaskStore {
   Future<void> close();
 }
 
+int compareOpenTasks(Task a, Task b) {
+  final aNoPrio = a.priority == null;
+  final bNoPrio = b.priority == null;
+  if (aNoPrio != bNoPrio) return aNoPrio ? 1 : -1;
+  if (a.priority != null && b.priority != null) {
+    final pc = a.priority!.compareTo(b.priority!);
+    if (pc != 0) return pc;
+  }
+  final aNoDue = a.dueDate == null;
+  final bNoDue = b.dueDate == null;
+  if (aNoDue != bNoDue) return aNoDue ? 1 : -1;
+  if (a.dueDate != null && b.dueDate != null) {
+    final dc = a.dueDate!.compareTo(b.dueDate!);
+    if (dc != 0) return dc;
+  }
+  return 0;
+}
+
 class InMemoryTaskStore implements TaskStore {
-  final List<Task> _tasks = [];
-  List<ScheduledSlot> _slots = [];
-  AppConfig _config = AppConfig.defaults();
+  final List<Task> _tasks;
+  List<ScheduledSlot> _slots;
+  AppConfig _config;
+
+  InMemoryTaskStore({
+    List<Task>? tasks,
+    List<ScheduledSlot>? slots,
+    AppConfig? config,
+  })  : _tasks = List<Task>.from(tasks ?? const []),
+        _slots = List<ScheduledSlot>.from(slots ?? const []),
+        _config = config ?? AppConfig.defaults();
+
+  List<Task> get rawTasks => List.unmodifiable(_tasks);
+  List<ScheduledSlot> get rawSlots => List.unmodifiable(_slots);
 
   @override
   Future<void> insertTask(Task task) async {
@@ -32,8 +61,10 @@ class InMemoryTaskStore implements TaskStore {
   @override
   Future<int> insertNewImportedTasks(List<Task> tasks) async {
     var count = 0;
-    final existing =
-        _tasks.where((t) => !t.completed).map((t) => t.rawTodoLine).toSet();
+    final existing = _tasks
+        .where((t) => !t.completed || t.source == TaskSource.gcal)
+        .map((t) => t.rawTodoLine)
+        .toSet();
     for (final t in tasks) {
       if (existing.add(t.rawTodoLine)) {
         _tasks.add(t);
@@ -44,14 +75,20 @@ class InMemoryTaskStore implements TaskStore {
   }
 
   @override
-  Future<List<Task>> listOpenTasks() async =>
-      _tasks.where((t) => !t.completed).toList();
+  Future<List<Task>> listOpenTasks() async {
+    final open = _tasks.where((t) => !t.completed).toList();
+    open.sort(compareOpenTasks);
+    return open;
+  }
 
   @override
   Future<void> markTaskCompleted(String taskId) async {
     final idx = _tasks.indexWhere((t) => t.id == taskId);
     if (idx != -1) {
-      _tasks[idx] = _tasks[idx].copyWith(completed: true);
+      _tasks[idx] = _tasks[idx].copyWith(
+        completed: true,
+        completedDate: CivilDate.today(),
+      );
     }
     _slots.removeWhere((s) => s.taskId == taskId);
   }
@@ -63,7 +100,11 @@ class InMemoryTaskStore implements TaskStore {
   }
 
   @override
-  Future<List<ScheduledSlot>> listScheduledSlots() async => List.of(_slots);
+  Future<List<ScheduledSlot>> listScheduledSlots() async {
+    final sorted = List<ScheduledSlot>.from(_slots)
+      ..sort((a, b) => a.startTime.compareTo(b.startTime));
+    return sorted;
+  }
 
   @override
   Future<void> replaceScheduledSlots(List<ScheduledSlot> slots) async {
