@@ -101,30 +101,37 @@ class TimeSlotConfig {
     }
   }
 
-  /// Expands day patterns like "Mon-Fri", "Mon-Sun", or "Mon,Wed,Fri" into ISO weekdays (1=Mon..7=Sun).
+  /// Expands day patterns like "Mon-Fri", "Mon,Wed,Fri", or mixed "Mon-Wed,Fri"
+  /// (ranges may wrap, e.g. "Fri-Mon") into ISO weekdays (1=Mon..7=Sun).
   List<int> activeWeekdays() {
     final trimmed = days.trim();
     if (trimmed.isEmpty) {
       throw ConfigValidationException("Empty days pattern in slot '$name'");
     }
-    final dashIdx = trimmed.indexOf('-');
-    if (dashIdx != -1) {
-      final startDay = _parseWeekday(trimmed.substring(0, dashIdx));
-      final endDay = _parseWeekday(trimmed.substring(dashIdx + 1));
-      final result = <int>[];
+    final result = <int>[];
+    for (final rawPart in trimmed.split(',')) {
+      final part = rawPart.trim();
+      if (part.isEmpty) {
+        throw ConfigValidationException(
+          "Empty entry in days pattern '$days' in slot '$name'",
+        );
+      }
+      final dashIdx = part.indexOf('-');
+      if (dashIdx == -1) {
+        final day = _parseWeekday(part);
+        if (!result.contains(day)) result.add(day);
+        continue;
+      }
+      final startDay = _parseWeekday(part.substring(0, dashIdx));
+      final endDay = _parseWeekday(part.substring(dashIdx + 1));
       var current = startDay;
       while (true) {
-        result.add(current);
+        if (!result.contains(current)) result.add(current);
         if (current == endDay) break;
         current = current == 7 ? 1 : current + 1;
       }
-      return result;
     }
-
-    return trimmed
-        .split(',')
-        .map((part) => _parseWeekday(part.trim()))
-        .toList();
+    return result;
   }
 
   static int _parseWeekday(String s) {

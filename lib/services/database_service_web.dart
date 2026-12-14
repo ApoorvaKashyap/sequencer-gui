@@ -10,6 +10,7 @@ import 'task_store.dart';
 const String _tasksKey = 'sequencer.tasks.v1';
 const String _slotsKey = 'sequencer.slots.v1';
 const String _configKey = 'sequencer.config.v1';
+const String _dismissedImportsKey = 'sequencer.dismissed_imports.v1';
 
 class DatabaseService {
   static Future<TaskStore> connect({bool inMemory = false}) async {
@@ -30,49 +31,99 @@ class WebTaskStore implements TaskStore {
       tasks: _readTasks(),
       slots: _readSlots(),
       config: _readConfig(),
+      dismissedImports: _readDismissedImports(),
     ));
   }
 
-  static List<Task> _readTasks() {
+  static List<String> _readDismissedImports() {
+    final raw = _getItem(_dismissedImportsKey);
+    if (raw == null || raw.isEmpty) return [];
     try {
-      final raw = web.window.localStorage.getItem(_tasksKey);
-      if (raw == null || raw.isEmpty) return [];
       final decoded = jsonDecode(raw);
-      if (decoded is! List) return [];
-      return decoded
-          .whereType<Map<String, dynamic>>()
-          .map(Task.fromJson)
-          .toList();
+      if (decoded is List) return decoded.whereType<String>().toList();
     } catch (_) {
-      return [];
+      // Fall through to backup below.
+    }
+    _backupCorrupt(_dismissedImportsKey, raw);
+    return [];
+  }
+
+  void _persistDismissedImports() {
+    web.window.localStorage.setItem(
+      _dismissedImportsKey,
+      jsonEncode(_inner.rawDismissedImports.toList()),
+    );
+  }
+
+  static String? _getItem(String key) {
+    try {
+      return web.window.localStorage.getItem(key);
+    } catch (_) {
+      return null;
     }
   }
 
-  static List<ScheduledSlot> _readSlots() {
+  /// Preserves an unreadable stored value under a timestamped backup key before
+  /// the next write overwrites it, so a bad record never silently destroys data.
+  static void _backupCorrupt(String key, String raw) {
     try {
-      final raw = web.window.localStorage.getItem(_slotsKey);
-      if (raw == null || raw.isEmpty) return [];
-      final decoded = jsonDecode(raw);
-      if (decoded is! List) return [];
-      return decoded
-          .whereType<Map<String, dynamic>>()
-          .map(ScheduledSlot.fromJson)
-          .toList();
+      final stamp = DateTime.now().toUtc().toIso8601String();
+      web.window.localStorage.setItem('$key.corrupt.$stamp', raw);
     } catch (_) {
-      return [];
+      // Best effort: quota may be exhausted.
     }
   }
+
+  static List<T> _readList<T>(
+    String key,
+    T Function(Map<String, dynamic>) fromJson,
+  ) {
+    final raw = _getItem(key);
+    if (raw == null || raw.isEmpty) return [];
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } catch (_) {
+      _backupCorrupt(key, raw);
+      return [];
+    }
+    if (decoded is! List) {
+      _backupCorrupt(key, raw);
+      return [];
+    }
+    final out = <T>[];
+    var skipped = false;
+    for (final item in decoded) {
+      if (item is! Map<String, dynamic>) {
+        skipped = true;
+        continue;
+      }
+      try {
+        out.add(fromJson(item));
+      } catch (_) {
+        skipped = true;
+      }
+    }
+    if (skipped) _backupCorrupt(key, raw);
+    return out;
+  }
+
+  static List<Task> _readTasks() => _readList(_tasksKey, Task.fromJson);
+
+  static List<ScheduledSlot> _readSlots() =>
+      _readList(_slotsKey, ScheduledSlot.fromJson);
 
   static AppConfig _readConfig() {
+    final raw = _getItem(_configKey);
+    if (raw == null || raw.isEmpty) return AppConfig.defaults();
     try {
-      final raw = web.window.localStorage.getItem(_configKey);
-      if (raw == null || raw.isEmpty) return AppConfig.defaults();
       final decoded = jsonDecode(raw);
-      if (decoded is! Map<String, dynamic>) return AppConfig.defaults();
-      return AppConfig.fromJson(decoded);
+      if (decoded is Map<String, dynamic>) return AppConfig.fromJson(decoded);
     } catch (_) {
-      return AppConfig.defaults();
+      // Fall through to backup below.
     }
+    _backupCorrupt(_configKey, raw);
+    return AppConfig.defaults();
   }
 
   void _persistTasks() {
@@ -124,6 +175,7 @@ class WebTaskStore implements TaskStore {
     await _inner.deleteTask(taskId);
     _persistTasks();
     _persistSlots();
+    _persistDismissedImports();
   }
 
   @override
@@ -131,8 +183,14 @@ class WebTaskStore implements TaskStore {
       _inner.listScheduledSlots();
 
   @override
-  Future<void> replaceScheduledSlots(List<ScheduledSlot> slots) async {
-    await _inner.replaceScheduledSlots(slots);
+  Future<void> replaceScheduledSlots(
+    List<ScheduledSlot> slots, {
+    CivilDateTime? keepEndedBefore,
+  }) async {
+    await _inner.replaceScheduledSlots(
+      slots,
+      keepEndedBefore: keepEndedBefore,
+    );
     _persistSlots();
   }
 

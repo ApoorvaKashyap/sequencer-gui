@@ -4,6 +4,7 @@ import '../models/calendar_models.dart';
 import '../models/config.dart';
 import '../models/schedule.dart';
 import '../models/task.dart';
+import 'google_account_auth.dart';
 
 export '../models/calendar_models.dart'
     show CalendarSyncException, detectGcalConflicts;
@@ -17,7 +18,12 @@ class GoogleCalendarService {
     String apiBase = '',
     String tokenUrl = '',
     String? storageDirOverride,
+    GoogleAccountAuth? accountAuth,
   });
+
+  static bool get usesAccountSignIn => false;
+
+  bool get accountSignInConfigured => false;
 
   void dispose() {}
 
@@ -74,6 +80,14 @@ class GoogleCalendarService {
 
   Future<void> deleteEvents(List<String> eventIds) async {}
 
+  Future<void> restoreEventTimes(
+    List<(String eventId, CivilDateTime start, CivilDateTime end)> updates,
+  ) async {
+    throw const CalendarSyncException(
+      'Google Calendar sync is only supported on native desktop/mobile builds.',
+    );
+  }
+
   static void classifyEvent({
     required GoogleCalendarConfig config,
     required bool isTargetCalendar,
@@ -82,6 +96,16 @@ class GoogleCalendarService {
     required List<ProtectedBlock> protectedBlocks,
     required List<Task> importedTasks,
     required Map<String, OwnedGcalEvent> ownedEvents,
+    Map<String, OwnedGcalEvent>? importedEvents,
   }) {}
+
+  Future<void> adoptImportedEvent({
+    required String eventId,
+    required String taskId,
+  }) async {
+    throw const CalendarSyncException(
+      'Google Calendar sync is only supported on native desktop/mobile builds.',
+    );
+  }
 }
 

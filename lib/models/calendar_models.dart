@@ -28,6 +28,7 @@ List<CalendarConflict> detectGcalConflicts({
     if (ev.startTime != slot.startTime || ev.endTime != slot.endTime) {
       conflicts.add(CalendarConflict(
         slotId: slot.id,
+        eventId: evId,
         taskDescription: taskMap[slot.taskId] ?? '(unknown task)',
         localStart: slot.startTime,
         localEnd: slot.endTime,
@@ -45,11 +46,17 @@ class OwnedGcalEvent {
   final CivilDateTime startTime;
   final CivilDateTime endTime;
 
+  /// Current event title/description in GCal (null when not known).
+  final String? summary;
+  final String? description;
+
   const OwnedGcalEvent({
     required this.eventId,
     this.taskId,
     required this.startTime,
     required this.endTime,
+    this.summary,
+    this.description,
   });
 }
 
@@ -58,15 +65,33 @@ class CalendarSyncState {
   final List<Task> importedTasks;
   final Map<String, OwnedGcalEvent> ownedEvents;
 
+  /// Source events of [importedTasks] (by event id, `taskId` unset) that have
+  /// not yet been adopted as Sequencer-owned events.
+  final Map<String, OwnedGcalEvent> importedEvents;
+
   const CalendarSyncState({
     this.protectedBlocks = const [],
     this.importedTasks = const [],
     this.ownedEvents = const {},
+    this.importedEvents = const {},
   });
+
+  CalendarSyncState copyWith({
+    Map<String, OwnedGcalEvent>? ownedEvents,
+    Map<String, OwnedGcalEvent>? importedEvents,
+  }) {
+    return CalendarSyncState(
+      protectedBlocks: protectedBlocks,
+      importedTasks: importedTasks,
+      ownedEvents: ownedEvents ?? this.ownedEvents,
+      importedEvents: importedEvents ?? this.importedEvents,
+    );
+  }
 }
 
 class CalendarConflict {
   final String slotId;
+  final String eventId;
   final String taskDescription;
   final CivilDateTime localStart;
   final CivilDateTime localEnd;
@@ -75,6 +100,7 @@ class CalendarConflict {
 
   const CalendarConflict({
     required this.slotId,
+    required this.eventId,
     required this.taskDescription,
     required this.localStart,
     required this.localEnd,

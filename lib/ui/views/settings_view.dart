@@ -102,6 +102,21 @@ class _SettingsViewState extends State<SettingsView> {
   }
 
   Future<void> _signInWithGoogle() async {
+    if (widget.controller.usesAccountSignIn) {
+      if (!widget.controller.hasOAuthCredentials) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Google sign-in is not configured in this build '
+              '(missing GOOGLE_SERVER_CLIENT_ID).',
+            ),
+          ),
+        );
+        return;
+      }
+      await widget.controller.authenticateGoogleCalendar();
+      return;
+    }
     if (!widget.controller.hasOAuthCredentials) {
       final configured = await _configureCredentials();
       if (!configured) return;
@@ -312,7 +327,7 @@ class _SettingsViewState extends State<SettingsView> {
                 const SizedBox(height: 8),
                 if (!gcalSupported)
                   Text(
-                    'Google Calendar sync and loopback OAuth2 are only supported on native Android and Linux builds.',
+                    'Google Calendar sync is only supported in the Android and Linux apps.',
                     style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                           color: Theme.of(context).colorScheme.onSurfaceVariant,
                         ),
@@ -382,19 +397,25 @@ class _SettingsViewState extends State<SettingsView> {
                     spacing: 8,
                     runSpacing: 6,
                     children: [
-                      Chip(
-                        avatar: Icon(
-                          widget.controller.hasOAuthCredentials
-                              ? Icons.verified_user_outlined
-                              : Icons.key_off_outlined,
-                          size: 16,
+                      if (!widget.controller.usesAccountSignIn)
+                        Chip(
+                          avatar: Icon(
+                            widget.controller.hasOAuthCredentials
+                                ? Icons.verified_user_outlined
+                                : Icons.key_off_outlined,
+                            size: 16,
+                          ),
+                          label: Text(
+                            widget.controller.hasOAuthCredentials
+                                ? 'OAuth Credentials: ${widget.controller.clientIdPreview ?? 'Configured'}'
+                                : 'OAuth Credentials: Not configured',
+                          ),
+                        )
+                      else if (!widget.controller.hasOAuthCredentials)
+                        const Chip(
+                          avatar: Icon(Icons.key_off_outlined, size: 16),
+                          label: Text('Google sign-in not configured in this build'),
                         ),
-                        label: Text(
-                          widget.controller.hasOAuthCredentials
-                              ? 'OAuth Credentials: ${widget.controller.clientIdPreview ?? 'Configured'}'
-                              : 'OAuth Credentials: Not configured',
-                        ),
-                      ),
                       Chip(
                         avatar: Icon(
                           widget.controller.hasOAuthToken
@@ -403,9 +424,12 @@ class _SettingsViewState extends State<SettingsView> {
                           size: 16,
                         ),
                         label: Text(
-                          widget.controller.hasOAuthToken
-                              ? 'Signed in'
-                              : 'Not signed in',
+                          !widget.controller.hasOAuthToken
+                              ? 'Not signed in'
+                              : widget.controller.usesAccountSignIn &&
+                                      widget.controller.clientIdPreview != null
+                                  ? 'Signed in as ${widget.controller.clientIdPreview}'
+                                  : 'Signed in',
                         ),
                       ),
                     ],
@@ -415,15 +439,16 @@ class _SettingsViewState extends State<SettingsView> {
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      OutlinedButton.icon(
-                        onPressed: isAuthBusy ? null : _configureCredentials,
-                        icon: const Icon(Icons.key_outlined, size: 18),
-                        label: Text(
-                          widget.controller.hasOAuthCredentials
-                              ? 'Update OAuth Secrets'
-                              : 'Enter OAuth Secrets',
+                      if (!widget.controller.usesAccountSignIn)
+                        OutlinedButton.icon(
+                          onPressed: isAuthBusy ? null : _configureCredentials,
+                          icon: const Icon(Icons.key_outlined, size: 18),
+                          label: Text(
+                            widget.controller.hasOAuthCredentials
+                                ? 'Update OAuth Secrets'
+                                : 'Enter OAuth Secrets',
+                          ),
                         ),
-                      ),
                       OutlinedButton.icon(
                         onPressed: isAuthBusy ? null : _signInWithGoogle,
                         icon: const Icon(Icons.login, size: 18),

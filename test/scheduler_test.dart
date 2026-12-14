@@ -269,6 +269,128 @@ void main() {
         isEmpty,
       );
     });
+
+    test('keeps an in-progress block in place and schedules only the remainder', () {
+      final scheduler = SchedulerService(_sampleConfig());
+      final task = Task.parseTodoLine('(A) Deep work dur:2h', TaskSource.cli);
+      final inProgress = ScheduledSlot(
+        id: 'running',
+        taskId: task.id,
+        startTime: CivilDateTime(2026, 12, 7, 9, 0),
+        endTime: CivilDateTime(2026, 12, 7, 10, 0),
+        chunkIndex: 0,
+        gcalEventId: 'ev-running',
+        hasSoftWarning: false,
+      );
+
+      final proposal = scheduler.proposeSchedule(
+        tasks: [task],
+        existingSlots: [inProgress],
+        protectedBlocks: const [],
+        now: CivilDateTime(2026, 12, 7, 9, 30),
+      );
+
+      expect(proposal.slots.first, inProgress);
+      final rest = proposal.slots.skip(1).toList();
+      final restMinutes = rest.fold<int>(
+        0,
+        (sum, s) => sum + s.startTime.minutesUntil(s.endTime),
+      );
+      expect(restMinutes, 60);
+      expect(rest.first.startTime, CivilDateTime(2026, 12, 7, 10, 0));
+      expect(rest.first.chunkIndex, 1);
+    });
+
+    test('ignores finished blocks when diffing and explains the reschedule', () {
+      final scheduler = SchedulerService(_sampleConfig());
+      final task = Task.parseTodoLine('(A) Missed dur:1h', TaskSource.cli);
+      final finished = ScheduledSlot(
+        id: 'done',
+        taskId: task.id,
+        startTime: CivilDateTime(2026, 12, 7, 8, 0),
+        endTime: CivilDateTime(2026, 12, 7, 9, 0),
+        chunkIndex: 0,
+        hasSoftWarning: false,
+      );
+      final proposal = scheduler.proposeSchedule(
+        tasks: [task],
+        existingSlots: [finished],
+        protectedBlocks: const [],
+        now: CivilDateTime(2026, 12, 7, 10, 0),
+      );
+      expect(proposal.slots.map((s) => s.id), isNot(contains('done')));
+      final diff = proposal.diffs.single;
+      expect(diff.kind, DiffKind.moved);
+      expect(diff.reason, contains('earlier block ended'));
+    });
+
+    AppConfig availableConfig(Strictness strictness) => _sampleConfig()
+        .copyWith(timeSlots: [
+      ..._sampleConfig().timeSlots,
+      TimeSlotConfig(
+        name: 'evening',
+        days: 'Mon-Sun',
+        start: '18:00',
+        end: '20:00',
+        slotType: SlotType.available,
+        strictness: strictness,
+      ),
+    ]);
+
+    test('soft available slot is preferred over other free time', () {
+      final scheduler = SchedulerService(availableConfig(Strictness.soft));
+      final task = Task.parseTodoLine('(A) Evening task dur:1h', TaskSource.cli);
+      final proposal = scheduler.proposeSchedule(
+        tasks: [task],
+        existingSlots: const [],
+        protectedBlocks: const [],
+        now: CivilDateTime(2026, 12, 7, 9, 0),
+      );
+      final slot = proposal.slots.single;
+      expect(slot.startTime, CivilDateTime(2026, 12, 7, 18, 0));
+      expect(slot.hasSoftWarning, isFalse);
+    });
+
+    test('soft available slot falls back with a warning when task cannot fit', () {
+      final scheduler = SchedulerService(availableConfig(Strictness.soft));
+      final task = Task.parseTodoLine(
+        '(A) Long atomic task dur:3h split:no',
+        TaskSource.cli,
+      );
+      final proposal = scheduler.proposeSchedule(
+        tasks: [task],
+        existingSlots: const [],
+        protectedBlocks: const [],
+        now: CivilDateTime(2026, 12, 7, 9, 0),
+      );
+      final slot = proposal.slots.single;
+      expect(slot.startTime, CivilDateTime(2026, 12, 7, 9, 0));
+      expect(slot.hasSoftWarning, isTrue);
+      expect(slot.warningReason, contains('outside configured available slots'));
+    });
+
+    test('hard available slot blocks all time outside it', () {
+      final scheduler = SchedulerService(availableConfig(Strictness.hard));
+      final fits = Task.parseTodoLine('(A) Fits dur:1h', TaskSource.cli);
+      final tooLong = Task.parseTodoLine(
+        '(B) Too long dur:3h split:no',
+        TaskSource.cli,
+      );
+      final proposal = scheduler.proposeSchedule(
+        tasks: [fits, tooLong],
+        existingSlots: const [],
+        protectedBlocks: const [],
+        now: CivilDateTime(2026, 12, 7, 9, 0),
+      );
+      expect(proposal.slots.single.taskId, fits.id);
+      expect(proposal.slots.single.startTime, CivilDateTime(2026, 12, 7, 18, 0));
+      expect(
+        proposal.warnings.any(
+          (w) => w.taskId == tooLong.id && w.message.contains('Could not fit'),
+        ),
+        isTrue,
+      );
+    });
   });
 }
 

@@ -118,5 +118,24 @@ void main() {
         await dir.delete(recursive: true);
       }
     });
+
+    test('expands mixed, wrapping, and list day patterns', () {
+      TimeSlotConfig slot(String days) => TimeSlotConfig(
+            name: 's',
+            days: days,
+            start: '09:00',
+            end: '10:00',
+            slotType: SlotType.blocked,
+            strictness: Strictness.hard,
+          );
+      expect(slot('Mon-Wed,Fri').activeWeekdays(), [1, 2, 3, 5]);
+      expect(slot('Fri-Mon').activeWeekdays(), [5, 6, 7, 1]);
+      expect(slot('Mon, Wed , Mon').activeWeekdays(), [1, 3]);
+      expect(slot('Sat-Sun, Wed').activeWeekdays(), [6, 7, 3]);
+      expect(
+        () => slot('Mon,,Tue').activeWeekdays(),
+        throwsA(isA<ConfigValidationException>()),
+      );
+    });
   });
 }

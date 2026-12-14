@@ -94,10 +94,43 @@ jobs:
       - name: Fetch dependencies
         run: flutter pub get
 
-      - name: Build Android APK & AppBundle
+      # Release artifacts must never fall back to the debug keystore. Required repo secrets:
+      #   ANDROID_KEYSTORE_BASE64  (base64 of upload-keystore.jks)
+      #   ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_PASSWORD, ANDROID_KEY_ALIAS
+      - name: Configure Android release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          flutter build apk --release
-          flutter build appbundle --release
+          for v in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_PASSWORD ANDROID_KEY_ALIAS; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Missing repository secret $v; refusing to publish debug-signed Android builds."
+              exit 1
+            fi
+          done
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/upload-keystore.jks
+          {
+            printf 'storePassword=%s\n' "$ANDROID_KEYSTORE_PASSWORD"
+            printf 'keyPassword=%s\n' "$ANDROID_KEY_PASSWORD"
+            printf 'keyAlias=%s\n' "$ANDROID_KEY_ALIAS"
+            printf 'storeFile=upload-keystore.jks\n'
+          } > android/key.properties
+
+      # Google Sign-In on Android needs the OAuth *web* client ID (not secret) as a
+      # repository variable: GOOGLE_SERVER_CLIENT_ID.
+      - name: Build Android APK & AppBundle
+        env:
+          SEQUENCER_REQUIRE_RELEASE_SIGNING: 'true'
+          GOOGLE_SERVER_CLIENT_ID: ${{ vars.GOOGLE_SERVER_CLIENT_ID }}
+        run: |
+          if [ -z "$GOOGLE_SERVER_CLIENT_ID" ]; then
+            echo "::error::Missing repository variable GOOGLE_SERVER_CLIENT_ID; Google Calendar sign-in would not work in this build."
+            exit 1
+          fi
+          flutter build apk --release --dart-define=GOOGLE_SERVER_CLIENT_ID="$GOOGLE_SERVER_CLIENT_ID"
+          flutter build appbundle --release --dart-define=GOOGLE_SERVER_CLIENT_ID="$GOOGLE_SERVER_CLIENT_ID"
 
       - name: Package Android artifacts
         env:
@@ -132,6 +165,7 @@ jobs:
             pkg-config \
             libgtk-3-dev \
             liblzma-dev \
+            libsecret-1-dev \
             libsqlite3-dev
 
       - name: Set up Flutter

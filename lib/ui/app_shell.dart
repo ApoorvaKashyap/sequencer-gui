@@ -80,7 +80,17 @@ class _AppShellState extends State<AppShell> {
               }
             }
           } else if (choice == ConflictResolutionChoice.keepLocal) {
-            widget.controller.resolveConflictsKeepLocal();
+            try {
+              await widget.controller.resolveConflictsKeepLocal();
+            } catch (e) {
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text('Failed to keep local schedule: $e'),
+                  ),
+                );
+              }
+            }
           }
         } finally {
           _showingConflictDialog = false;

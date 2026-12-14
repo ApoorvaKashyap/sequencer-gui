@@ -84,11 +84,15 @@ class _GridMeta {
   final Uint8List prevDayBit;
   final Uint8List baseBlocked;
 
+  /// 1 when `available` slots are configured and this cell lies outside all of them.
+  final Uint8List outsideAvailable;
+
   _GridMeta(int len)
       : minsOfDay = Uint16List(len),
         dayBit = Uint8List(len),
         prevDayBit = Uint8List(len),
-        baseBlocked = Uint8List(len);
+        baseBlocked = Uint8List(len),
+        outsideAvailable = Uint8List(len);
 }
 
 class _AllocatedChunk {
@@ -119,6 +123,23 @@ class SchedulerService {
 
     final compiledSlots = _CompiledTimeSlot.compileAll(config.timeSlots);
     final protectedMask = Uint8List(_totalSteps);
+
+    // Blocks already in progress stay where they are; their time counts toward the task.
+    final pinnedSlots = <ScheduledSlot>[];
+    final pinnedMinutes = <String, int>{};
+    final pinnedCounts = <String, int>{};
+    for (final s in existingSlots) {
+      if (taskById.containsKey(s.taskId) &&
+          s.startTime < now &&
+          s.endTime > now) {
+        pinnedSlots.add(s);
+        pinnedMinutes[s.taskId] =
+            (pinnedMinutes[s.taskId] ?? 0) + s.startTime.minutesUntil(s.endTime);
+        pinnedCounts[s.taskId] = (pinnedCounts[s.taskId] ?? 0) + 1;
+        _markIntervalOccupied(protectedMask, gridStart, s.startTime, s.endTime);
+      }
+    }
+
     for (final block in protectedBlocks) {
       _markIntervalOccupied(
         protectedMask,
@@ -127,6 +148,15 @@ class SchedulerService {
         block.endTime,
       );
     }
+
+    // `available` slots whitelist time: outside every hard one is blocked,
+    // outside every available slot (hard or soft) is a soft-constraint fallback.
+    final availableSlots = compiledSlots
+        .where((s) => s.slotType == SlotType.available)
+        .toList(growable: false);
+    final hardAvailableSlots = availableSlots
+        .where((s) => s.strictness == Strictness.hard)
+        .toList(growable: false);
 
     final gridMeta = _GridMeta(_totalSteps);
     for (var idx = 0; idx < _totalSteps; idx++) {
@@ -151,6 +181,15 @@ class SchedulerService {
           }
         }
       }
+      if (!blocked &&
+          hardAvailableSlots.isNotEmpty &&
+          !hardAvailableSlots.any((s) => s.matches(mins, dBit, pBit))) {
+        blocked = true;
+      }
+      if (availableSlots.isNotEmpty &&
+          !availableSlots.any((s) => s.matches(mins, dBit, pBit))) {
+        gridMeta.outsideAvailable[idx] = 1;
+      }
       gridMeta.baseBlocked[idx] = blocked ? 1 : 0;
     }
 
@@ -174,9 +213,11 @@ class SchedulerService {
         compiledSlots: compiledSlots,
         gridMeta: gridMeta,
         gridStart: gridStart,
+        pinnedMinutes: pinnedMinutes,
+        pinnedCounts: pinnedCounts,
       );
 
-      finalSlots = slots;
+      finalSlots = [...pinnedSlots, ...slots];
       finalWarnings = warnings;
 
       if (missedDeadlineIds.isEmpty) break;
@@ -219,6 +260,8 @@ class SchedulerService {
     required List<_CompiledTimeSlot> compiledSlots,
     required _GridMeta gridMeta,
     required CivilDateTime gridStart,
+    required Map<String, int> pinnedMinutes,
+    required Map<String, int> pinnedCounts,
   }) {
     final sorted = List<Task>.from(openTasks)
       ..sort((a, b) {
@@ -250,9 +293,12 @@ class SchedulerService {
     final missedDeadlineIds = <String>[];
 
     for (final task in sorted) {
+      final neededMinutes =
+          task.durationMinutes - (pinnedMinutes[task.id] ?? 0);
       final totalNeededSteps =
-          (task.durationMinutes + _stepMinutes - 1) ~/ _stepMinutes;
+          (neededMinutes + _stepMinutes - 1) ~/ _stepMinutes;
       if (totalNeededSteps <= 0) continue;
+      final chunkIndexOffset = pinnedCounts[task.id] ?? 0;
 
       final minChunkMins = math.max(task.minChunkMinutes ?? globalMinChunk, 5);
       final minChunkSteps = task.isSplittable
@@ -439,7 +485,7 @@ class SchedulerService {
           taskId: task.id,
           startTime: startTime,
           endTime: endTime,
-          chunkIndex: chunkIdx,
+          chunkIndex: chunkIdx + chunkIndexOffset,
           gcalEventId: null,
           hasSoftWarning: softReason != null,
           warningReason: softReason,
@@ -587,6 +633,8 @@ class SchedulerService {
       }
     }
 
+    if (meta.outsideAvailable[idx] != 0) isSoft = true;
+
     if (!isSoft && task.preferredWindow != null) {
       final win = task.preferredWindow!;
       if (!win.contains(ClockTime(mins ~/ 60, mins % 60))) {
@@ -631,6 +679,10 @@ class SchedulerService {
             );
           }
         }
+      }
+
+      if (meta.outsideAvailable[idx] != 0) {
+        cellReasons.add('outside configured available slots');
       }
 
       if (task.preferredWindow != null) {
@@ -687,11 +739,14 @@ class SchedulerService {
     List<ScheduledSlot> newSlots,
     CivilDateTime now,
   ) {
+    // Only current/future blocks are compared; finished blocks are kept as history.
     final oldByTask = <String, List<ScheduledSlot>>{};
+    final pastByTask = <String, List<ScheduledSlot>>{};
     for (final s in oldSlots) {
-      (oldByTask[s.taskId] ??= []).add(s);
+      final target = s.endTime > now ? oldByTask : pastByTask;
+      (target[s.taskId] ??= []).add(s);
     }
-    for (final list in oldByTask.values) {
+    for (final list in [...oldByTask.values, ...pastByTask.values]) {
       list.sort((a, b) => a.startTime.compareTo(b.startTime));
     }
 
@@ -708,7 +763,17 @@ class SchedulerService {
       final oldList = oldByTask[task.id];
       final newList = newByTask[task.id];
 
-      if (oldList == null && newList != null) {
+      final pastList = pastByTask[task.id];
+      if (oldList == null && newList != null && pastList != null) {
+        diffs.add(ScheduleDiff(
+          taskId: task.id,
+          taskDescription: task.description,
+          kind: DiffKind.moved,
+          oldSummary: formatSlotsSummary(pastList),
+          newSummary: formatSlotsSummary(newList),
+          reason: 'Rescheduled: an earlier block ended without the task being marked complete',
+        ));
+      } else if (oldList == null && newList != null) {
         diffs.add(ScheduleDiff(
           taskId: task.id,
           taskDescription: task.description,
@@ -739,21 +804,15 @@ class SchedulerService {
           }
         }
         if (!same) {
-          final hadExpired = oldList.any((s) => s.endTime < now);
-          final (kind, reason) = hadExpired
+          final (kind, reason) = oldList.length != newList.length
               ? (
-                  DiffKind.moved,
-                  'Rescheduled expired slot that was not marked complete',
+                  DiffKind.resizedOrSplit,
+                  'Re-chunked (${oldList.length} -> ${newList.length} blocks) to fit around higher-priority tasks',
                 )
-              : (oldList.length != newList.length
-                  ? (
-                      DiffKind.resizedOrSplit,
-                      'Re-chunked (${oldList.length} -> ${newList.length} blocks) to fit around higher-priority tasks',
-                    )
-                  : (
-                      DiffKind.moved,
-                      'Moved to accommodate higher-priority tasks or updated constraints',
-                    ));
+              : (
+                  DiffKind.moved,
+                  'Moved to accommodate higher-priority tasks or updated constraints',
+                );
 
           diffs.add(ScheduleDiff(
             taskId: task.id,

@@ -51,7 +51,13 @@ android {
         release {
             signingConfig = if (keystorePropertiesFile.exists()) {
                 signingConfigs.getByName("release")
+            } else if (System.getenv("SEQUENCER_REQUIRE_RELEASE_SIGNING") == "true") {
+                throw GradleException(
+                    "android/key.properties is missing but SEQUENCER_REQUIRE_RELEASE_SIGNING=true; " +
+                        "refusing to sign a release build with the debug key."
+                )
             } else {
+                // Local convenience only: lets `flutter run --release` work without a keystore.
                 signingConfigs.getByName("debug")
             }
         }

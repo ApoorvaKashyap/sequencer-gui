@@ -84,6 +84,33 @@ void main() {
       expect(protectedBlocks.first.title, 'Dentist Appointment');
     });
 
+    test('records source events of keyed imports for adoption', () {
+      final importedTasks = <Task>[];
+      final importedEvents = <String, OwnedGcalEvent>{};
+      GoogleCalendarService.classifyEvent(
+        config: GoogleCalendarConfig.defaults().copyWith(
+          enabled: true,
+          importCalendarTasks: true,
+        ),
+        isTargetCalendar: true,
+        eventJson: {
+          'id': 'workout_20261208T090000Z',
+          'status': 'confirmed',
+          'summary': '(B) Workout dur:1h',
+          'start': {'dateTime': '2026-12-08T09:00:00Z'},
+          'end': {'dateTime': '2026-12-08T10:00:00Z'},
+        },
+        protectedBlocks: <ProtectedBlock>[],
+        importedTasks: importedTasks,
+        ownedEvents: <String, OwnedGcalEvent>{},
+        importedEvents: importedEvents,
+      );
+      expect(importedTasks.single.importKey, 'gcal:workout_20261208T090000Z');
+      final ev = importedEvents['workout_20261208T090000Z']!;
+      expect(ev.taskId, isNull);
+      expect(ev.summary, '(B) Workout dur:1h');
+    });
+
     test('detects moved owned GCal events as conflicts', () {
       final task = Task.parseTodoLine('(A) Write docs dur:1h', TaskSource.gui);
       final slot = ScheduledSlot(
@@ -349,6 +376,195 @@ void main() {
           throwsA(isA<CalendarSyncException>()),
         );
         svc.dispose();
+      } finally {
+        await server.close(force: true);
+        await dir.delete(recursive: true);
+      }
+    });
+
+    test('refreshes the access token once and retries after HTTP 401', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final dir = await Directory.systemTemp.createTemp('seq_401_test_');
+      final ops = <String>[];
+      try {
+        server.listen((req) async {
+          final auth = req.headers.value('authorization');
+          ops.add('${req.method} ${req.uri.path} $auth');
+          if (req.method == 'POST' && req.uri.path == '/') {
+            await utf8.decoder.bind(req).join();
+            req.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentType = ContentType.json
+              ..write(jsonEncode({'access_token': 'fresh', 'expires_in': 3600}));
+          } else if (auth != 'Bearer fresh') {
+            req.response.statusCode = HttpStatus.unauthorized;
+          } else {
+            req.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentType = ContentType.json
+              ..write(jsonEncode({'items': <Object>[]}));
+          }
+          await req.response.close();
+        });
+
+        await File(p.join(dir.path, 'token.json')).writeAsString(jsonEncode({
+          'access_token': 'revoked',
+          'refresh_token': 'refresh-1',
+          'expires_at_utc':
+              DateTime.now().toUtc().add(const Duration(hours: 1)).toIso8601String(),
+        }));
+
+        final baseUrl = 'http://127.0.0.1:${server.port}';
+        final svc = GoogleCalendarService(
+          GoogleCalendarConfig.defaults().copyWith(
+            enabled: true,
+            targetCalendarId: 'work-cal',
+            readCalendarIds: ['work-cal'],
+          ),
+          apiBase: baseUrl,
+          tokenUrl: baseUrl,
+          storageDirOverride: dir.path,
+        );
+        await svc.saveClientCredentials(clientId: 'id', clientSecret: 'secret');
+
+        final state = await svc.pullCalendarState(horizonDays: 1);
+        svc.dispose();
+
+        expect(state.protectedBlocks, isEmpty);
+        expect(ops, [
+          'GET /calendars/work-cal/events Bearer revoked',
+          'POST / null',
+          'GET /calendars/work-cal/events Bearer fresh',
+        ]);
+      } finally {
+        await server.close(force: true);
+        await dir.delete(recursive: true);
+      }
+    });
+
+    test('pushSchedule updates the title of a reused event when the task changed', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final dir = await Directory.systemTemp.createTemp('seq_retitle_test_');
+      final ops = <String>[];
+      final bodies = <Map<String, dynamic>>[];
+      try {
+        server.listen((req) async {
+          ops.add('${req.method} ${req.uri.path}');
+          final raw = await utf8.decoder.bind(req).join();
+          if (raw.isNotEmpty) bodies.add(jsonDecode(raw) as Map<String, dynamic>);
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write('{}');
+          await req.response.close();
+        });
+
+        await File(p.join(dir.path, 'token.json')).writeAsString(jsonEncode({
+          'access_token': 'test-access',
+          'refresh_token': null,
+          'expires_at_utc':
+              DateTime.now().toUtc().add(const Duration(hours: 1)).toIso8601String(),
+        }));
+
+        final baseUrl = 'http://127.0.0.1:${server.port}';
+        final svc = GoogleCalendarService(
+          GoogleCalendarConfig.defaults().copyWith(enabled: true),
+          apiBase: baseUrl,
+          tokenUrl: baseUrl,
+          storageDirOverride: dir.path,
+        );
+        final task = Task.parseTodoLine('(A) Renamed task dur:1h', TaskSource.gui);
+        final start = CivilDateTime(2026, 12, 8, 9, 0);
+        final end = CivilDateTime(2026, 12, 8, 10, 0);
+
+        final updated = await svc.pushSchedule(
+          tasks: [task],
+          slots: [
+            ScheduledSlot(
+              id: 'slot-1',
+              taskId: task.id,
+              startTime: start,
+              endTime: end,
+              chunkIndex: 0,
+              hasSoftWarning: false,
+            ),
+          ],
+          existingOwned: {
+            'ev1': OwnedGcalEvent(
+              eventId: 'ev1',
+              taskId: task.id,
+              startTime: start,
+              endTime: end,
+              summary: '(A) Old name',
+              description: 'stale',
+            ),
+          },
+        );
+        svc.dispose();
+
+        expect(updated.single.gcalEventId, 'ev1');
+        expect(ops, ['PATCH /calendars/primary/events/ev1']);
+        expect(bodies.single['summary'], '(A) Renamed task');
+        expect(bodies.single.containsKey('start'), isFalse);
+      } finally {
+        await server.close(force: true);
+        await dir.delete(recursive: true);
+      }
+    });
+
+    test('restoreEventTimes PATCHes owned events back to local times', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final dir = await Directory.systemTemp.createTemp('seq_restore_test_');
+      final ops = <String>[];
+      final bodies = <Map<String, dynamic>>[];
+      try {
+        server.listen((req) async {
+          ops.add('${req.method} ${req.uri.path}');
+          bodies.add(
+            jsonDecode(await utf8.decoder.bind(req).join())
+                as Map<String, dynamic>,
+          );
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode({'id': 'ev_moved'}));
+          await req.response.close();
+        });
+
+        await File(p.join(dir.path, 'token.json')).writeAsString(jsonEncode({
+          'access_token': 'test-access',
+          'refresh_token': null,
+          'expires_at_utc':
+              DateTime.now().toUtc().add(const Duration(hours: 1)).toIso8601String(),
+        }));
+
+        final baseUrl = 'http://127.0.0.1:${server.port}';
+        final svc = GoogleCalendarService(
+          GoogleCalendarConfig.defaults().copyWith(enabled: true),
+          apiBase: baseUrl,
+          tokenUrl: baseUrl,
+          storageDirOverride: dir.path,
+        );
+        final start = CivilDateTime(2026, 12, 8, 9, 0);
+        final end = CivilDateTime(2026, 12, 8, 10, 0);
+        await svc.restoreEventTimes([('ev_moved', start, end)]);
+        await svc.adoptImportedEvent(eventId: 'ev_src', taskId: 'task-9');
+        svc.dispose();
+
+        expect(ops, [
+          'PATCH /calendars/primary/events/ev_moved',
+          'PATCH /calendars/primary/events/ev_src',
+        ]);
+        expect(bodies[0]['start']['dateTime'], start.toLocalRfc3339());
+        expect(bodies[0]['end']['dateTime'], end.toLocalRfc3339());
+        expect(bodies[1], {
+          'extendedProperties': {
+            'private': {
+              'sequencer_owned': 'true',
+              'sequencer_task_id': 'task-9',
+            },
+          },
+        });
       } finally {
         await server.close(force: true);
         await dir.delete(recursive: true);

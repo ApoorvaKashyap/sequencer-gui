@@ -46,7 +46,7 @@ class DatabaseService implements TaskStore {
 
     final db = await openDatabase(
       resolvedPath,
-      version: 3,
+      version: 4,
       singleInstance: !inMemory,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
@@ -64,6 +64,9 @@ class DatabaseService implements TaskStore {
         if (version >= 3) {
           await _applyV3(db);
         }
+        if (version >= 4) {
+          await _applyV4(db);
+        }
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2 && newVersion >= 2) {
@@ -71,6 +74,9 @@ class DatabaseService implements TaskStore {
         }
         if (oldVersion < 3 && newVersion >= 3) {
           await _applyV3(db);
+        }
+        if (oldVersion < 4 && newVersion >= 4) {
+          await _applyV4(db);
         }
       },
     );
@@ -139,6 +145,20 @@ class DatabaseService implements TaskStore {
     ''');
   }
 
+  /// Adds stable import identities (so recurring GCal instances import separately)
+  /// and tombstones for imported tasks the user deleted (so sync doesn't re-import them).
+  static Future<void> _applyV4(Database db) async {
+    await db.execute('ALTER TABLE tasks ADD COLUMN import_key TEXT');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_tasks_import_key ON tasks(import_key)',
+    );
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS dismissed_imports (
+        dedupe_key TEXT PRIMARY KEY NOT NULL
+      )
+    ''');
+  }
+
   @override
   Future<AppConfig> loadConfig() async {
     final rows = await _db.query(
@@ -191,18 +211,35 @@ class DatabaseService implements TaskStore {
     return _db.transaction((txn) async {
       final existingRows = await txn.query(
         'tasks',
-        columns: ['raw_todo_line'],
+        columns: ['raw_todo_line', 'import_key', 'completed'],
         where: 'completed = 0 OR source = ?',
         whereArgs: [TaskSource.gcal.wireValue],
       );
+      final dismissedRows = await txn.query(
+        'dismissed_imports',
+        columns: ['dedupe_key'],
+      );
       final seen = <String>{
-        for (final r in existingRows) r['raw_todo_line'] as String,
+        for (final r in dismissedRows) r['dedupe_key'] as String,
       };
+      // Open tasks without an import key (typed manually, or imported before keys
+      // existed) still block a keyed import with identical text.
+      final openUnkeyedLines = <String>{};
+      for (final r in existingRows) {
+        final raw = r['raw_todo_line'] as String;
+        final key = r['import_key'] as String?;
+        seen.add(key ?? raw);
+        if (key == null && r['completed'] == 0) openUnkeyedLines.add(raw);
+      }
 
       var inserted = 0;
       final batch = txn.batch();
       for (final task in tasks) {
-        if (!seen.add(task.rawTodoLine)) continue;
+        if (task.importKey != null &&
+            openUnkeyedLines.contains(task.rawTodoLine)) {
+          continue;
+        }
+        if (!seen.add(task.dedupeKey)) continue;
         batch.insert(
           'tasks',
           _taskToRow(task),
@@ -247,11 +284,31 @@ class DatabaseService implements TaskStore {
 
   @override
   Future<void> deleteTask(String taskId) async {
-    await _db.delete(
-      'tasks',
-      where: 'id = ?',
-      whereArgs: [taskId],
-    );
+    await _db.transaction((txn) async {
+      final rows = await txn.query(
+        'tasks',
+        columns: ['source', 'raw_todo_line', 'import_key'],
+        where: 'id = ?',
+        whereArgs: [taskId],
+        limit: 1,
+      );
+      if (rows.isNotEmpty &&
+          rows.first['source'] == TaskSource.gcal.wireValue) {
+        await txn.insert(
+          'dismissed_imports',
+          {
+            'dedupe_key':
+                rows.first['import_key'] ?? rows.first['raw_todo_line'],
+          },
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
+      await txn.delete(
+        'tasks',
+        where: 'id = ?',
+        whereArgs: [taskId],
+      );
+    });
   }
 
   @override
@@ -264,14 +321,30 @@ class DatabaseService implements TaskStore {
   }
 
   @override
-  Future<void> replaceScheduledSlots(List<ScheduledSlot> slots) async {
+  Future<void> replaceScheduledSlots(
+    List<ScheduledSlot> slots, {
+    CivilDateTime? keepEndedBefore,
+  }) async {
     await _db.transaction((txn) async {
-      await txn.delete('scheduled_slots');
+      if (keepEndedBefore == null) {
+        await txn.delete('scheduled_slots');
+      } else {
+        // ISO-8601 civil timestamps sort lexicographically.
+        await txn.delete(
+          'scheduled_slots',
+          where: 'end_time > ?',
+          whereArgs: [keepEndedBefore.formatIso()],
+        );
+      }
       if (slots.isEmpty) return;
 
       final batch = txn.batch();
       for (final slot in slots) {
-        batch.insert('scheduled_slots', _slotToRow(slot));
+        batch.insert(
+          'scheduled_slots',
+          _slotToRow(slot),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
       }
       await batch.commit(noResult: true);
     });
@@ -314,10 +387,11 @@ class DatabaseService implements TaskStore {
         'min_chunk_minutes': task.minChunkMinutes,
         'preferred_window_start': task.preferredWindow?.start.formatHhMm(),
         'preferred_window_end': task.preferredWindow?.end.formatHhMm(),
-        'projects': task.projects.join(','),
-        'contexts': task.contexts.join(','),
+        'projects': jsonEncode(task.projects),
+        'contexts': jsonEncode(task.contexts),
         'source': task.source.wireValue,
         'raw_todo_line': task.rawTodoLine,
+        'import_key': task.importKey,
       };
 
   static Task _rowToTask(Map<String, Object?> row) {
@@ -330,8 +404,8 @@ class DatabaseService implements TaskStore {
           )
         : null;
 
-    final projectsRaw = (row['projects'] as String?) ?? '';
-    final contextsRaw = (row['contexts'] as String?) ?? '';
+    final projects = _decodeTagList(row['projects'] as String?);
+    final contexts = _decodeTagList(row['contexts'] as String?);
 
     return Task(
       id: row['id'] as String,
@@ -349,15 +423,29 @@ class DatabaseService implements TaskStore {
       isSplittable: (row['is_splittable'] as int) != 0,
       minChunkMinutes: row['min_chunk_minutes'] as int?,
       preferredWindow: preferredWindow,
-      projects: projectsRaw.isEmpty
-          ? const []
-          : List.unmodifiable(projectsRaw.split(',')),
-      contexts: contextsRaw.isEmpty
-          ? const []
-          : List.unmodifiable(contextsRaw.split(',')),
+      projects: projects,
+      contexts: contexts,
       source: TaskSource.fromWire((row['source'] as String?) ?? 'gui'),
       rawTodoLine: row['raw_todo_line'] as String,
+      importKey: row['import_key'] as String?,
     );
+  }
+
+  /// Tags are stored as a JSON array so values containing commas survive.
+  /// Rows written before that used a comma-joined string, which is still read.
+  static List<String> _decodeTagList(String? raw) {
+    if (raw == null || raw.isEmpty) return const [];
+    if (raw.startsWith('[')) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          return List.unmodifiable(decoded.map((e) => e.toString()));
+        }
+      } on FormatException {
+        // Fall back to the legacy format below.
+      }
+    }
+    return List.unmodifiable(raw.split(','));
   }
 
   static Map<String, Object?> _slotToRow(ScheduledSlot slot) => {

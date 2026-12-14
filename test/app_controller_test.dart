@@ -125,6 +125,77 @@ void main() {
       controller.jumpToToday();
     });
 
+    test('applyProposal re-plans and asks for review when the proposal is stale', () async {
+      final store = InMemoryTaskStore();
+      final controller = AppController();
+      await controller.initialize(storeOverride: store);
+
+      await controller.addTaskFromLine('(A) Planned dur:30m');
+      await controller.generateProposal();
+      // Something changes behind the shown proposal (e.g. a sync import).
+      final late = Task.parseTodoLine('(A) Arrived later dur:30m', TaskSource.gui);
+      await store.insertTask(late);
+
+      await controller.applyProposal();
+      expect(controller.proposal, isNotNull);
+      expect(controller.activeTab, AppTab.preview);
+      expect(controller.statusMessage, contains('Review the updated proposal'));
+      expect(await store.listScheduledSlots(), isEmpty);
+      expect(
+        controller.proposal!.slots.map((s) => s.taskId),
+        contains(late.id),
+      );
+
+      // Applying the refreshed proposal goes through.
+      await controller.applyProposal();
+      expect(controller.proposal, isNull);
+      expect((await store.listScheduledSlots()).length, 2);
+      controller.dispose();
+    });
+
+    test('applyProposal keeps finished blocks as history', () async {
+      final task = Task.parseTodoLine('(A) Missed yesterday dur:30m', TaskSource.gui);
+      final yesterday = CivilDate.today().addDays(-1);
+      final pastSlot = ScheduledSlot(
+        id: 'past-1',
+        taskId: task.id,
+        startTime: CivilDateTime(yesterday.year, yesterday.month, yesterday.day, 9),
+        endTime: CivilDateTime(yesterday.year, yesterday.month, yesterday.day, 9, 30),
+        chunkIndex: 0,
+        hasSoftWarning: false,
+      );
+      final store = InMemoryTaskStore(tasks: [task], slots: [pastSlot]);
+      final controller = AppController();
+      await controller.initialize(storeOverride: store);
+
+      await controller.generateProposal();
+      final diff = controller.proposal!.diffs.single;
+      expect(diff.reason, contains('earlier block ended'));
+      await controller.applyProposal();
+
+      final slots = await store.listScheduledSlots();
+      expect(slots.map((s) => s.id), contains('past-1'));
+      expect(slots.length, 2);
+      controller.dispose();
+    });
+
+    test('user mutations are queued behind in-flight work instead of dropped', () async {
+      final store = InMemoryTaskStore();
+      final controller = AppController();
+      await controller.initialize(storeOverride: store);
+      await controller.addTaskFromLine('(A) Existing dur:30m');
+
+      final running = controller.generateProposal();
+      expect(controller.isBusy, isTrue);
+      final added = await controller.addTaskFromLine('(B) Added while busy dur:30m');
+      await running;
+
+      expect(added, isNotNull);
+      expect(controller.tasks.map((t) => t.id), contains(added!.id));
+      expect(controller.isBusy, isFalse);
+      controller.dispose();
+    });
+
     test('InMemoryTaskStore sorts open tasks and sets completedDate', () async {
       final store = InMemoryTaskStore();
       final low = Task.parseTodoLine('(C) Low dur:30m', TaskSource.gui);

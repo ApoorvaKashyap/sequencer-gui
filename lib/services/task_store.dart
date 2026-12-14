@@ -9,7 +9,12 @@ abstract interface class TaskStore {
   Future<void> markTaskCompleted(String taskId);
   Future<void> deleteTask(String taskId);
   Future<List<ScheduledSlot>> listScheduledSlots();
-  Future<void> replaceScheduledSlots(List<ScheduledSlot> slots);
+  /// Replaces scheduled slots with [slots]. When [keepEndedBefore] is given,
+  /// existing slots that ended at or before it are kept as history.
+  Future<void> replaceScheduledSlots(
+    List<ScheduledSlot> slots, {
+    CivilDateTime? keepEndedBefore,
+  });
   Future<void> applyGcalSlotUpdates(
     List<(String slotId, CivilDateTime start, CivilDateTime end)> updates,
   );
@@ -40,17 +45,23 @@ class InMemoryTaskStore implements TaskStore {
   final List<Task> _tasks;
   List<ScheduledSlot> _slots;
   AppConfig _config;
+  final Set<String> _dismissedImports;
 
   InMemoryTaskStore({
     List<Task>? tasks,
     List<ScheduledSlot>? slots,
     AppConfig? config,
+    Iterable<String>? dismissedImports,
   })  : _tasks = List<Task>.from(tasks ?? const []),
         _slots = List<ScheduledSlot>.from(slots ?? const []),
-        _config = config ?? AppConfig.defaults();
+        _config = config ?? AppConfig.defaults(),
+        _dismissedImports = {...?dismissedImports};
 
   List<Task> get rawTasks => List.unmodifiable(_tasks);
   List<ScheduledSlot> get rawSlots => List.unmodifiable(_slots);
+
+  /// Dedupe keys of GCal-imported tasks the user deleted.
+  Set<String> get rawDismissedImports => Set.unmodifiable(_dismissedImports);
 
   @override
   Future<void> insertTask(Task task) async {
@@ -63,10 +74,18 @@ class InMemoryTaskStore implements TaskStore {
     var count = 0;
     final existing = _tasks
         .where((t) => !t.completed || t.source == TaskSource.gcal)
-        .map((t) => t.rawTodoLine)
-        .toSet();
+        .map((t) => t.dedupeKey)
+        .toSet()
+      ..addAll(_dismissedImports);
+    final openUnkeyedLines = {
+      for (final t in _tasks)
+        if (!t.completed && t.importKey == null) t.rawTodoLine,
+    };
     for (final t in tasks) {
-      if (existing.add(t.rawTodoLine)) {
+      if (t.importKey != null && openUnkeyedLines.contains(t.rawTodoLine)) {
+        continue;
+      }
+      if (existing.add(t.dedupeKey)) {
         _tasks.add(t);
         count++;
       }
@@ -95,6 +114,11 @@ class InMemoryTaskStore implements TaskStore {
 
   @override
   Future<void> deleteTask(String taskId) async {
+    for (final t in _tasks) {
+      if (t.id == taskId && t.source == TaskSource.gcal) {
+        _dismissedImports.add(t.dedupeKey);
+      }
+    }
     _tasks.removeWhere((t) => t.id == taskId);
     _slots.removeWhere((s) => s.taskId == taskId);
   }
@@ -107,8 +131,17 @@ class InMemoryTaskStore implements TaskStore {
   }
 
   @override
-  Future<void> replaceScheduledSlots(List<ScheduledSlot> slots) async {
-    _slots = List.of(slots);
+  Future<void> replaceScheduledSlots(
+    List<ScheduledSlot> slots, {
+    CivilDateTime? keepEndedBefore,
+  }) async {
+    final newIds = {for (final s in slots) s.id};
+    _slots = [
+      if (keepEndedBefore != null)
+        for (final s in _slots)
+          if (s.endTime <= keepEndedBefore && !newIds.contains(s.id)) s,
+      ...slots,
+    ];
   }
 
   @override

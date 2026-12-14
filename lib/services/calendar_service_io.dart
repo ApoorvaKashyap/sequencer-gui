@@ -15,6 +15,8 @@ import '../models/config.dart';
 import '../models/schedule.dart';
 import '../models/task.dart';
 import 'file_utils_io.dart';
+import 'google_account_auth.dart';
+import 'google_sign_in_account_auth.dart';
 
 export '../models/calendar_models.dart'
     show CalendarSyncException, detectGcalConflicts;
@@ -22,7 +24,14 @@ export '../models/calendar_models.dart'
 const String _gcalApiBase = 'https://www.googleapis.com/calendar/v3';
 const String _oauthAuthUrl = 'https://accounts.google.com/o/oauth2/v2/auth';
 const String _oauthTokenUrl = 'https://oauth2.googleapis.com/token';
-const String _oauthScope = 'https://www.googleapis.com/auth/calendar';
+// Least privilege: read calendars/events, write events. Unlike the full `calendar`
+// scope this cannot create/delete calendars or change sharing and settings.
+const List<String> _oauthScopes = [
+  'https://www.googleapis.com/auth/calendar.readonly',
+  'https://www.googleapis.com/auth/calendar.events',
+];
+// Account-based tokens don't report their expiry; refresh well inside the usual hour.
+const Duration _accountTokenTtl = Duration(minutes: 45);
 const Duration _oauthTimeout = Duration(minutes: 5);
 const int _maxGcalPages = 100;
 const int _maxHttpAttempts = 3;
@@ -216,28 +225,51 @@ class GoogleCalendarService {
   Future<String>? _refreshInFlight;
   int _tokenEpoch = 0;
 
+  /// Set on Android: Google Sign-In replaces the desktop loopback flow, and
+  /// tokens come from Play services instead of a stored refresh token.
+  final GoogleAccountAuth? _accountAuth;
+  String? _accountToken;
+  DateTime? _accountTokenExpiresAt;
+
   GoogleCalendarService(
     this.config, {
     http.Client? httpClient,
     String apiBase = _gcalApiBase,
     this.tokenUrl = _oauthTokenUrl,
     this.storageDirOverride,
+    GoogleAccountAuth? accountAuth,
   })  : _http = httpClient ?? http.Client(),
         _apiBase = apiBase.replaceAll(RegExp(r'/+$'), ''),
         _secrets = storageDirOverride != null
             ? _FileSecretStore(storageDirOverride)
-            : const _KeychainSecretStore();
+            : const _KeychainSecretStore(),
+        _accountAuth = accountAuth ??
+            (Platform.isAndroid && storageDirOverride == null
+                ? const GoogleSignInAccountAuth()
+                : null);
+
+  /// True where sign-in uses the platform Google account (Android) rather than
+  /// user-entered Desktop OAuth credentials and a browser loopback flow.
+  static bool get usesAccountSignIn => Platform.isAndroid;
+
+  /// Whether account-based sign-in is configured in this build (Android only).
+  bool get accountSignInConfigured => _accountAuth?.isConfigured ?? false;
 
   void dispose() {
     _http.close();
   }
 
-  Future<bool> hasStoredToken() => _secrets.containsKey(_tokenStorageKey);
+  Future<bool> hasStoredToken() =>
+      _accountAuth?.isSignedIn() ?? _secrets.containsKey(_tokenStorageKey);
 
-  Future<bool> hasClientCredentials() =>
-      _secrets.containsKey(_credentialsStorageKey);
+  Future<bool> hasClientCredentials() async =>
+      _accountAuth?.isConfigured ??
+      await _secrets.containsKey(_credentialsStorageKey);
 
+  /// Desktop: a shortened OAuth client ID. Android: the signed-in account email.
   Future<String?> getClientIdPreview() async {
+    final account = _accountAuth;
+    if (account != null) return account.signedInEmail();
     try {
       final secret = await _loadClientSecret();
       final id = secret.clientId.trim();
@@ -254,6 +286,11 @@ class GoogleCalendarService {
     required String clientId,
     required String clientSecret,
   }) async {
+    if (_accountAuth != null) {
+      throw const CalendarSyncException(
+        'OAuth client credentials are not used on Android; sign in with Google instead.',
+      );
+    }
     final cleanId = sanitizeText(clientId).trim();
     final cleanSecret = sanitizeText(clientSecret).trim();
     if (cleanId.isEmpty || cleanSecret.isEmpty) {
@@ -273,6 +310,12 @@ class GoogleCalendarService {
   Future<void> clearToken() async {
     _tokenEpoch++;
     _cachedToken = null;
+    _accountToken = null;
+    final account = _accountAuth;
+    if (account != null) {
+      await account.signOut();
+      return;
+    }
     await _secrets.delete(_tokenStorageKey);
   }
 
@@ -329,6 +372,12 @@ class GoogleCalendarService {
   Future<void> authenticateInteractive({
     void Function(Uri authUri)? onAuthUrlReady,
   }) async {
+    final account = _accountAuth;
+    if (account != null) {
+      _accountToken = null;
+      await account.signIn(_oauthScopes);
+      return;
+    }
     final secret = await _loadClientSecret();
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     try {
@@ -341,7 +390,7 @@ class GoogleCalendarService {
         'client_id': secret.clientId,
         'redirect_uri': redirectUri,
         'response_type': 'code',
-        'scope': _oauthScope,
+        'scope': _oauthScopes.join(' '),
         'access_type': 'offline',
         'prompt': 'consent',
         'state': oauthState,
@@ -520,6 +569,8 @@ class GoogleCalendarService {
   }
 
   Future<String> _validAccessToken() async {
+    final account = _accountAuth;
+    if (account != null) return _validAccountToken(account);
     var token = _cachedToken;
     if (token == null) {
       final raw = await _secrets.read(_tokenStorageKey);
@@ -559,6 +610,30 @@ class GoogleCalendarService {
     }
   }
 
+  Future<String> _validAccountToken(GoogleAccountAuth account) async {
+    final cached = _accountToken;
+    final expiresAt = _accountTokenExpiresAt;
+    if (cached != null &&
+        expiresAt != null &&
+        DateTime.now().toUtc().isBefore(expiresAt)) {
+      return cached;
+    }
+    if (!await account.isSignedIn()) {
+      throw const CalendarSyncException(
+        'Not signed in. Please sign in to Google Calendar in Settings.',
+      );
+    }
+    final token = await account.accessToken(_oauthScopes);
+    if (token == null || token.isEmpty) {
+      throw const CalendarSyncException(
+        'Google Calendar access needs to be approved again. Sign in again in Settings.',
+      );
+    }
+    _accountToken = token;
+    _accountTokenExpiresAt = DateTime.now().toUtc().add(_accountTokenTtl);
+    return token;
+  }
+
   Future<String> _refreshAccessToken(_StoredToken token, int epoch) async {
     final refreshToken = token.refreshToken;
     if (refreshToken == null || refreshToken.isEmpty) {
@@ -580,6 +655,13 @@ class GoogleCalendarService {
         },
       ),
     );
+    if (resp.statusCode == HttpStatus.badRequest ||
+        resp.statusCode == HttpStatus.unauthorized) {
+      // invalid_grant / invalid_client: the refresh token was revoked or expired.
+      throw const CalendarSyncException(
+        'Google sign-in has expired or was revoked. Sign in again in Settings.',
+      );
+    }
     _ensureSuccess(resp, 'OAuth token refresh');
     final json = _decodeJsonObject(resp.body, 'OAuth token refresh');
     final expiresIn = _requireInt(json, 'expires_in', 'OAuth token refresh');
@@ -608,11 +690,11 @@ class GoogleCalendarService {
   Future<CalendarSyncState> pullCalendarState({
     int horizonDays = defaultPlanningHorizonDays,
   }) async {
-    final accessToken = await _validAccessToken();
+    await _validAccessToken();
     final calendars = <(String id, bool isTarget, bool includeNonOwned)>[];
 
     if (config.readCalendarIds.isEmpty) {
-      final all = await _listAllCalendars(accessToken);
+      final all = await _listAllCalendars();
       for (final c in all) {
         final id = c['id'];
         if (id is! String || id.isEmpty) continue;
@@ -626,7 +708,7 @@ class GoogleCalendarService {
       final needsPrimaryResolution = config.targetCalendarId == 'primary' ||
           config.readCalendarIds.contains('primary');
       if (needsPrimaryResolution) {
-        primaryEmailId = await _tryResolvePrimaryCalendarId(accessToken);
+        primaryEmailId = await _tryResolvePrimaryCalendarId();
       }
 
       bool isSameCalendar(String a, String b) {
@@ -662,6 +744,7 @@ class GoogleCalendarService {
     final protectedBlocks = <ProtectedBlock>[];
     final importedTasks = <Task>[];
     final ownedEvents = <String, OwnedGcalEvent>{};
+    final importedEvents = <String, OwnedGcalEvent>{};
 
     // Process calendars with bounded concurrency.
     for (var i = 0; i < calendars.length; i += _gcalConcurrency) {
@@ -669,7 +752,6 @@ class GoogleCalendarService {
       final results = await Future.wait(
         batch.map((entry) async {
           final items = await _fetchCalendarEvents(
-            accessToken: accessToken,
             calendarId: entry.$1,
             timeMin: timeMin,
             timeMax: timeMax,
@@ -688,6 +770,7 @@ class GoogleCalendarService {
             protectedBlocks: protectedBlocks,
             importedTasks: importedTasks,
             ownedEvents: ownedEvents,
+            importedEvents: importedEvents,
           );
         }
       }
@@ -697,18 +780,16 @@ class GoogleCalendarService {
       protectedBlocks: protectedBlocks,
       importedTasks: importedTasks,
       ownedEvents: ownedEvents,
+      importedEvents: importedEvents,
     );
   }
 
-  Future<String?> _tryResolvePrimaryCalendarId(String accessToken) async {
+  Future<String?> _tryResolvePrimaryCalendarId() async {
     try {
       final uri = Uri.parse('$_apiBase/calendars/primary');
-      final resp = await _sendWithRetry(
+      final resp = await _authed(
         idempotent: true,
-        makeRequest: () => _http.get(
-          uri,
-          headers: {'Authorization': 'Bearer $accessToken'},
-        ),
+        send: (auth) => _http.get(uri, headers: auth),
       );
       if (resp.statusCode >= 200 && resp.statusCode < 300) {
         final json = _decodeJsonObject(resp.body, 'Resolve primary calendar');
@@ -718,14 +799,15 @@ class GoogleCalendarService {
     return null;
   }
 
-  /// Reconciles scheduled slots against `target_calendar_id`, reusing unchanged events,
-  /// creating missing ones concurrently, rolling back on failure, and deleting stale ones.
+  /// Reconciles scheduled slots against `target_calendar_id`: reuses unchanged events
+  /// (refreshing their title/description if the task changed), creates missing ones
+  /// concurrently, rolls back on failure, and deletes stale ones.
   Future<List<ScheduledSlot>> pushSchedule({
     required List<Task> tasks,
     required List<ScheduledSlot> slots,
     required Map<String, OwnedGcalEvent> existingOwned,
   }) async {
-    final accessToken = await _validAccessToken();
+    await _validAccessToken();
     final encodedCal = Uri.encodeComponent(config.targetCalendarId);
     final createUri = Uri.parse('$_apiBase/calendars/$encodedCal/events');
 
@@ -733,9 +815,11 @@ class GoogleCalendarService {
     final remainingOwned = Map<String, OwnedGcalEvent>.from(existingOwned);
     final updatedSlots = List<ScheduledSlot>.from(slots);
     final toCreate = <(int idx, Map<String, dynamic> body)>[];
+    final toRetitle = <(String eventId, Map<String, dynamic> body)>[];
 
     for (var idx = 0; idx < slots.length; idx++) {
       final slot = slots[idx];
+      final body = _buildEventBody(slot, taskMap[slot.taskId]);
       OwnedGcalEvent? matched;
       for (final ev in remainingOwned.values) {
         if (ev.taskId == slot.taskId &&
@@ -748,12 +832,39 @@ class GoogleCalendarService {
       if (matched != null) {
         remainingOwned.remove(matched.eventId);
         updatedSlots[idx] = slot.copyWith(gcalEventId: matched.eventId);
+        final known = matched.summary != null || matched.description != null;
+        if (known &&
+            (matched.summary != body['summary'] ||
+                matched.description != body['description'])) {
+          toRetitle.add((
+            matched.eventId,
+            {'summary': body['summary'], 'description': body['description']},
+          ));
+        }
       } else {
-        toCreate.add((
-          idx,
-          _buildEventBody(slot, taskMap[slot.taskId]),
-        ));
+        toCreate.add((idx, body));
       }
+    }
+
+    // Title updates first: nothing has been created yet, so a failure needs no rollback.
+    try {
+      for (var i = 0; i < toRetitle.length; i += _gcalConcurrency) {
+        final batch = toRetitle.skip(i).take(_gcalConcurrency);
+        await Future.wait(
+          batch.map(
+            (u) => _patchEvent(
+              encodedCal: encodedCal,
+              eventId: u.$1,
+              body: u.$2,
+              operation: 'Update GCal event title',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      throw CalendarSyncException(
+        'Failed to update scheduled event in Google Calendar: $e',
+      );
     }
 
     final newlyCreatedIds = <String>[];
@@ -766,7 +877,6 @@ class GoogleCalendarService {
           try {
             final created = await _createEvent(
               createUri: createUri,
-              accessToken: accessToken,
               body: item.$2,
             );
             final id = created['id'] as String?;
@@ -788,7 +898,6 @@ class GoogleCalendarService {
         await _deleteEvent(
           encodedCal: encodedCal,
           eventId: newId,
-          accessToken: accessToken,
         ).catchError((_) {});
       }
       throw CalendarSyncException(
@@ -805,7 +914,6 @@ class GoogleCalendarService {
             (eventId) => _deleteEvent(
               encodedCal: encodedCal,
               eventId: eventId,
-              accessToken: accessToken,
             ),
           ),
         );
@@ -815,7 +923,6 @@ class GoogleCalendarService {
         await _deleteEvent(
           encodedCal: encodedCal,
           eventId: newId,
-          accessToken: accessToken,
         ).catchError((_) {});
       }
       throw CalendarSyncException(
@@ -829,7 +936,7 @@ class GoogleCalendarService {
   /// Deletes specific owned events by ID from `target_calendar_id`.
   Future<void> deleteEvents(List<String> eventIds) async {
     if (eventIds.isEmpty) return;
-    final accessToken = await _validAccessToken();
+    await _validAccessToken();
     final encodedCal = Uri.encodeComponent(config.targetCalendarId);
     for (var i = 0; i < eventIds.length; i += _gcalConcurrency) {
       final batch = eventIds.skip(i).take(_gcalConcurrency);
@@ -838,16 +945,98 @@ class GoogleCalendarService {
           (eventId) => _deleteEvent(
             encodedCal: encodedCal,
             eventId: eventId,
-            accessToken: accessToken,
           ),
         ),
       );
     }
   }
 
-  Future<List<Map<String, dynamic>>> _listAllCalendars(
-    String accessToken,
+  /// Moves owned events on `target_calendar_id` back to the given local times
+  /// (used when the user keeps the local schedule over a GCal-side move).
+  Future<void> restoreEventTimes(
+    List<(String eventId, CivilDateTime start, CivilDateTime end)> updates,
   ) async {
+    if (updates.isEmpty) return;
+    await _validAccessToken();
+    final encodedCal = Uri.encodeComponent(config.targetCalendarId);
+    for (var i = 0; i < updates.length; i += _gcalConcurrency) {
+      final batch = updates.skip(i).take(_gcalConcurrency);
+      await Future.wait(
+        batch.map(
+          (u) => _patchEvent(
+            encodedCal: encodedCal,
+            eventId: u.$1,
+            body: {
+              'start': {'dateTime': u.$2.toLocalRfc3339()},
+              'end': {'dateTime': u.$3.toLocalRfc3339()},
+            },
+            operation: 'Restore GCal event time',
+          ),
+        ),
+      );
+    }
+  }
+
+  /// Marks the source event of an imported task as Sequencer-owned for [taskId],
+  /// so the next push moves or replaces it instead of leaving a duplicate block.
+  Future<void> adoptImportedEvent({
+    required String eventId,
+    required String taskId,
+  }) async {
+    await _validAccessToken();
+    await _patchEvent(
+      encodedCal: Uri.encodeComponent(config.targetCalendarId),
+      eventId: eventId,
+      body: {
+        'extendedProperties': {
+          'private': {
+            'sequencer_owned': 'true',
+            'sequencer_task_id': taskId,
+          },
+        },
+      },
+      operation: 'Adopt imported GCal event',
+    );
+  }
+
+  /// Sends an authenticated request. On HTTP 401 (token revoked or expired early)
+  /// it refreshes the access token once and retries.
+  Future<http.Response> _authed({
+    required bool idempotent,
+    required Future<http.Response> Function(Map<String, String> authHeaders)
+        send,
+  }) async {
+    var token = await _validAccessToken();
+    var resp = await _sendWithRetry(
+      idempotent: idempotent,
+      makeRequest: () => send({'Authorization': 'Bearer $token'}),
+    );
+    if (resp.statusCode != HttpStatus.unauthorized) return resp;
+    token = await _forceRefresh(token);
+    // A 401 means the request was not processed, so retrying is safe even for POST.
+    return _sendWithRetry(
+      idempotent: idempotent,
+      makeRequest: () => send({'Authorization': 'Bearer $token'}),
+    );
+  }
+
+  /// Marks [rejected] as expired (unless another call already replaced it) and
+  /// returns a freshly refreshed access token.
+  Future<String> _forceRefresh(String rejected) async {
+    final account = _accountAuth;
+    if (account != null) {
+      if (_accountToken == rejected) _accountToken = null;
+      await account.invalidate(rejected);
+      return _validAccessToken();
+    }
+    final cached = _cachedToken;
+    if (cached != null && cached.accessToken == rejected) {
+      cached.expiresAtUtc = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
+    }
+    return _validAccessToken();
+  }
+
+  Future<List<Map<String, dynamic>>> _listAllCalendars() async {
     final entries = <Map<String, dynamic>>[];
     String? pageToken;
 
@@ -857,12 +1046,9 @@ class GoogleCalendarService {
           'pageToken': ?pageToken,
         },
       );
-      final resp = await _sendWithRetry(
+      final resp = await _authed(
         idempotent: true,
-        makeRequest: () => _http.get(
-          uri,
-          headers: {'Authorization': 'Bearer $accessToken'},
-        ),
+        send: (auth) => _http.get(uri, headers: auth),
       );
       _ensureSuccess(resp, 'List calendars');
       final json = _decodeJsonObject(resp.body, 'List calendars');
@@ -878,7 +1064,6 @@ class GoogleCalendarService {
   }
 
   Future<List<Map<String, dynamic>>> _fetchCalendarEvents({
-    required String accessToken,
     required String calendarId,
     required String timeMin,
     required String timeMax,
@@ -897,12 +1082,9 @@ class GoogleCalendarService {
           'pageToken': ?pageToken,
         },
       );
-      final resp = await _sendWithRetry(
+      final resp = await _authed(
         idempotent: true,
-        makeRequest: () => _http.get(
-          uri,
-          headers: {'Authorization': 'Bearer $accessToken'},
-        ),
+        send: (auth) => _http.get(uri, headers: auth),
       );
       _ensureSuccess(resp, 'Fetch calendar events');
       final json = _decodeJsonObject(resp.body, 'Fetch calendar events');
@@ -919,17 +1101,13 @@ class GoogleCalendarService {
 
   Future<Map<String, dynamic>> _createEvent({
     required Uri createUri,
-    required String accessToken,
     required Map<String, dynamic> body,
   }) async {
-    final resp = await _sendWithRetry(
+    final resp = await _authed(
       idempotent: false,
-      makeRequest: () => _http.post(
+      send: (auth) => _http.post(
         createUri,
-        headers: {
-          'Authorization': 'Bearer $accessToken',
-          'Content-Type': 'application/json',
-        },
+        headers: {...auth, 'Content-Type': 'application/json'},
         body: jsonEncode(body),
       ),
     );
@@ -937,20 +1115,36 @@ class GoogleCalendarService {
     return _decodeJsonObject(resp.body, 'Create GCal event');
   }
 
+  Future<void> _patchEvent({
+    required String encodedCal,
+    required String eventId,
+    required Map<String, dynamic> body,
+    required String operation,
+  }) async {
+    final uri = Uri.parse(
+      '$_apiBase/calendars/$encodedCal/events/${Uri.encodeComponent(eventId)}',
+    );
+    final resp = await _authed(
+      idempotent: true,
+      send: (auth) => _http.patch(
+        uri,
+        headers: {...auth, 'Content-Type': 'application/json'},
+        body: jsonEncode(body),
+      ),
+    );
+    _ensureSuccess(resp, operation);
+  }
+
   Future<void> _deleteEvent({
     required String encodedCal,
     required String eventId,
-    required String accessToken,
   }) async {
     final encodedEvent = Uri.encodeComponent(eventId);
     final uri =
         Uri.parse('$_apiBase/calendars/$encodedCal/events/$encodedEvent');
-    final resp = await _sendWithRetry(
+    final resp = await _authed(
       idempotent: true,
-      makeRequest: () => _http.delete(
-        uri,
-        headers: {'Authorization': 'Bearer $accessToken'},
-      ),
+      send: (auth) => _http.delete(uri, headers: auth),
     );
     if (resp.statusCode == HttpStatus.notFound ||
         resp.statusCode == HttpStatus.gone) {
@@ -989,6 +1183,7 @@ class GoogleCalendarService {
     required List<ProtectedBlock> protectedBlocks,
     required List<Task> importedTasks,
     required Map<String, OwnedGcalEvent> ownedEvents,
+    Map<String, OwnedGcalEvent>? importedEvents,
   }) {
     if (eventJson['status'] == 'cancelled') return;
 
@@ -1014,6 +1209,8 @@ class GoogleCalendarService {
           taskId: taskId,
           startTime: startNaive,
           endTime: endNaive,
+          summary: eventJson['summary'] as String?,
+          description: eventJson['description'] as String?,
         );
       }
       return;
@@ -1042,6 +1239,18 @@ class GoogleCalendarService {
           : summary.trim();
       try {
         var task = Task.parseTodoLine(candidateLine, TaskSource.gcal);
+        // Each recurring instance has its own event id, so it imports separately.
+        final eventId = eventJson['id'] as String?;
+        if (eventId != null && eventId.isNotEmpty) {
+          task = task.copyWith(importKey: 'gcal:$eventId');
+          importedEvents?[eventId] = OwnedGcalEvent(
+            eventId: eventId,
+            startTime: startNaive,
+            endTime: endNaive,
+            summary: eventJson['summary'] as String?,
+            description: eventJson['description'] as String?,
+          );
+        }
         if (!RegExp(r'(?:^|\s)dur:').hasMatch(candidateLine)) {
           task = task.copyWith(
             durationMinutes: elapsedMinutes.clamp(15, maxDurationMinutes),

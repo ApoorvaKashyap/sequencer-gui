@@ -209,6 +209,10 @@ class Task {
   final TaskSource source;
   final String rawTodoLine;
 
+  /// Stable identity of the external item this task was imported from
+  /// (e.g. `gcal:<eventId>`), or null for locally created tasks.
+  final String? importKey;
+
   const Task({
     required this.id,
     required this.description,
@@ -225,7 +229,12 @@ class Task {
     required this.contexts,
     required this.source,
     required this.rawTodoLine,
+    this.importKey,
   });
+
+  /// Key used to de-duplicate imports: the import identity when known,
+  /// otherwise the raw todo.txt line (legacy rows and manual tasks).
+  String get dedupeKey => importKey ?? rawTodoLine;
 
   Task copyWith({
     String? id,
@@ -248,6 +257,7 @@ class Task {
     List<String>? contexts,
     TaskSource? source,
     String? rawTodoLine,
+    String? importKey,
   }) {
     return Task(
       id: id ?? this.id,
@@ -270,6 +280,7 @@ class Task {
       contexts: contexts ?? this.contexts,
       source: source ?? this.source,
       rawTodoLine: rawTodoLine ?? this.rawTodoLine,
+      importKey: importKey ?? this.importKey,
     );
   }
 
@@ -487,6 +498,7 @@ class Task {
         'contexts': contexts,
         'source': source.wireValue,
         'raw_todo_line': rawTodoLine,
+        'import_key': importKey,
       };
 
   factory Task.fromJson(Map<String, dynamic> json) {
@@ -523,6 +535,7 @@ class Task {
       ),
       source: TaskSource.fromWire((json['source'] as String?) ?? 'gui'),
       rawTodoLine: json['raw_todo_line'] as String,
+      importKey: json['import_key'] as String?,
     );
   }
 
